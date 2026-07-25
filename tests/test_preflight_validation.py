@@ -502,3 +502,269 @@ def test_validate_only_full_mission_has_no_notes() -> None:
     )
     payload = _json(result)
     assert "notes" not in _file_by_role(payload, "mission")
+
+
+# ---------------------------------------------------------------------------
+# Actionable schema errors (audit: every schema mistake printed one opaque line)
+# ---------------------------------------------------------------------------
+
+
+def _mission_lines(**overrides: str) -> list[str]:
+    """A valid minimal mission as text lines, so a test can break exactly one."""
+    return [
+        overrides.get("schema_version", "schema_version: mission.v7"),
+        "mission_id: authoring_001",
+        "vehicle_profile: quadplane_v1",
+        "planned_home: {lat: 52.0, lon: 4.0, altitude_amsl_m: 12.0}",
+        "defaults: {cruise_speed_mps: 18.0, altitude_reference: relative_home}",
+        "route:",
+        overrides.get(
+            "route_first", "  - {id: takeoff, action: vtol_takeoff, altitude_m: 80.0}"
+        ),
+        "  - {id: rtl, action: rtl}",
+    ]
+
+
+def _write_mission(tmp_path: Path, name: str, lines: list[str]) -> Path:
+    path = tmp_path / name
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def _validate_text(mission: Path):
+    return runner.invoke(
+        app, ["estimate", str(mission), str(VEHICLE), "--validate-only"]
+    )
+
+
+def test_validate_only_text_names_the_field_behind_each_authoring_mistake(
+    tmp_path: Path,
+) -> None:
+    """Four different mistakes must not print four identical lines.
+
+    Before this, a bad enum, a quoted number, an unknown field and an empty
+    route all rendered `FAILED (Mission file failed schema validation.)` and
+    nothing else, so the message told an author only that something, somewhere,
+    was wrong.
+    """
+    bad_enum = _write_mission(
+        tmp_path,
+        "bad_enum.yaml",
+        _mission_lines(
+            route_first="  - {id: takeoff, action: waypoints, altitude_m: 80.0}"
+        ),
+    )
+    quoted_number = _write_mission(
+        tmp_path,
+        "quoted_number.yaml",
+        _mission_lines(
+            route_first='  - {id: takeoff, action: vtol_takeoff, altitude_m: "110 m"}'
+        ),
+    )
+    unknown_field = _write_mission(
+        tmp_path,
+        "unknown_field.yaml",
+        [*_mission_lines(), "constraints: {maximum_wind_mps: 10.0}"],
+    )
+    empty_route = _write_mission(
+        tmp_path,
+        "empty_route.yaml",
+        _mission_lines()[:5] + ["route: []"],
+    )
+
+    reports = {
+        name: _validate_text(path).stderr
+        for name, path in (
+            ("bad_enum", bad_enum),
+            ("quoted_number", quoted_number),
+            ("unknown_field", unknown_field),
+            ("empty_route", empty_route),
+        )
+    }
+
+    assert "route.0.action: Input should be" in reports["bad_enum"]
+    assert "'vtol_takeoff'" in reports["bad_enum"]
+    assert "route.0.altitude_m: " in reports["quoted_number"]
+    unknown_field_report = reports["unknown_field"]
+    assert "constraints.maximum_wind_mps: Extra inputs are not permitted" in (
+        unknown_field_report
+    )
+    assert "route: List should have at least 1 item" in reports["empty_route"]
+    # The whole point: four mistakes, four distinguishable reports.
+    assert len(set(reports.values())) == 4
+
+
+def test_validate_only_text_reports_every_schema_error_not_only_the_first(
+    tmp_path: Path,
+) -> None:
+    mission = _write_mission(
+        tmp_path,
+        "two_errors.yaml",
+        _mission_lines(
+            route_first="  - {id: takeoff, action: waypoints, altitude_m: 80.0}"
+        )
+        + ["constraints: {maximum_wind_mps: 10.0}"],
+    )
+
+    stderr = _validate_text(mission).stderr
+
+    assert "route.0.action: Input should be" in stderr
+    assert "constraints.maximum_wind_mps: Extra inputs are not permitted" in stderr
+
+
+def test_validate_only_text_caps_the_error_list_and_points_at_json(
+    tmp_path: Path,
+) -> None:
+    """A broken block can produce dozens of errors; the CLI stays scannable."""
+    route = [
+        f"  - {{id: wp{index}, action: waypoints, altitude_m: 80.0}}"
+        for index in range(8)
+    ]
+    mission = _write_mission(
+        tmp_path, "many.yaml", _mission_lines()[:5] + ["route:"] + route
+    )
+
+    stderr = _validate_text(mission).stderr
+
+    reported = [line for line in stderr.splitlines() if line.startswith("  route.")]
+    assert len(reported) == 5
+    assert "... and 3 more" in stderr
+    assert "--validate-format json" in stderr
+
+
+def test_validate_only_json_carries_every_schema_error(tmp_path: Path) -> None:
+    mission = _write_mission(
+        tmp_path,
+        "two_errors.yaml",
+        _mission_lines(
+            route_first="  - {id: takeoff, action: waypoints, altitude_m: 80.0}"
+        )
+        + ["constraints: {maximum_wind_mps: 10.0}"],
+    )
+
+    result = runner.invoke(
+        app,
+        [
+            "estimate",
+            str(mission),
+            str(VEHICLE),
+            "--validate-only",
+            "--validate-format",
+            "json",
+        ],
+    )
+
+    detail = _file_by_role(_json(result), "mission")["error"]["detail"]
+    assert detail["validation_error_count"] == 2
+    assert detail["validation_errors"] == [
+        (
+            "route.0.action: Input should be 'takeoff', 'vtol_takeoff', 'waypoint', "
+            "'loiter_time', 'land' or 'rtl'"
+        ),
+        "constraints.maximum_wind_mps: Extra inputs are not permitted",
+    ]
+
+
+# ---------------------------------------------------------------------------
+# YAML syntax errors (audit: line and column were discarded)
+# ---------------------------------------------------------------------------
+
+
+def test_yaml_syntax_error_reports_the_problem_with_line_and_column(
+    tmp_path: Path,
+) -> None:
+    """A stray indent has a position; PyYAML supplies it and it must survive.
+
+    The error used to read `FAILED (Unable to parse mission file.)`, which is
+    the same line a truncated file, a tab character or an unclosed quote gives.
+    """
+    mission = tmp_path / "stray_indent.yaml"
+    mission.write_text(
+        "\n".join(
+            [
+                "schema_version: mission.v7",
+                "mission_id: stray_001",
+                "planned_home:",
+                "  lat: 52.0",
+                "   lon: -8.6100",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    stderr = _validate_text(mission).stderr
+
+    assert "mapping values are not allowed" in stderr
+    # 1-based, as an editor reports it: the offending token is on the fifth line.
+    assert "Line 5, column 7" in stderr
+
+
+def test_yaml_syntax_error_json_detail_carries_the_mark(tmp_path: Path) -> None:
+    mission = tmp_path / "stray_indent.yaml"
+    mission.write_text("a: 1\n b: 2\n  c: 3\n", encoding="utf-8")
+
+    result = runner.invoke(
+        app,
+        [
+            "estimate",
+            str(mission),
+            str(VEHICLE),
+            "--validate-only",
+            "--validate-format",
+            "json",
+        ],
+    )
+
+    detail = _file_by_role(_json(result), "mission")["error"]["detail"]
+    assert detail["format"] == "yaml"
+    assert detail["parse_error_type"] == "ScannerError"
+    assert detail["parse_error_problem"]
+    assert detail["parse_error_line"] >= 1
+    assert detail["parse_error_column"] >= 1
+
+
+def test_yaml_error_without_a_mark_keeps_the_plain_message(tmp_path: Path) -> None:
+    """A ReaderError is a YAMLError with no problem_mark; do not invent one."""
+    mission = tmp_path / "control_character.yaml"
+    mission.write_text("mission_id: a\x00b\n", encoding="utf-8")
+
+    result = runner.invoke(
+        app,
+        [
+            "estimate",
+            str(mission),
+            str(VEHICLE),
+            "--validate-only",
+            "--validate-format",
+            "json",
+        ],
+    )
+
+    error = _file_by_role(_json(result), "mission")["error"]
+    assert error["message"] == "Unable to parse mission file."
+    assert error["detail"]["parse_error_type"] == "ReaderError"
+    assert "parse_error_line" not in error["detail"]
+
+
+def test_load_mission_yaml_mark_is_reported_one_based(tmp_path: Path) -> None:
+    """PyYAML marks are 0-based; operators and editors count from one."""
+    from bvlos_sim.adapters.io import _YAML_LOADER, InputLoadError, load_mission
+
+    source = "a: 1\n b: 2: 3\n"
+    mission = tmp_path / "stray_indent.yaml"
+    mission.write_text(source, encoding="utf-8")
+
+    with pytest.raises(yaml.MarkedYAMLError) as raw_info:
+        yaml.load(source, Loader=_YAML_LOADER)
+    raw_mark = raw_info.value.problem_mark
+    assert raw_mark is not None
+
+    with pytest.raises(InputLoadError) as exc_info:
+        load_mission(mission)
+
+    details = exc_info.value.details
+    assert details["parse_error_line"] == raw_mark.line + 1
+    assert details["parse_error_column"] == raw_mark.column + 1
+    assert details["parse_error_problem"] == raw_info.value.problem
+    assert "mapping values are not allowed" in str(exc_info.value)

@@ -84,6 +84,54 @@ def validation_error_summary(
     }
 
 
+def validation_error_lines(exc: ValidationError) -> list[str]:
+    """Return every schema error as one compact ``path: message`` line.
+
+    :func:`validation_error_summary` reports only the first error because its
+    result has to fit the scalar ``EstimatorContextValue`` union that diagnostic
+    contexts accept. A renderer that can afford a list wants all of them: a
+    mission carrying four authoring mistakes otherwise costs four
+    validate-fix-revalidate rounds, one error revealed per round.
+    """
+    lines: list[str] = []
+    for error in exc.errors(include_url=False):
+        path = ".".join(str(part) for part in error["loc"]) or "<root>"
+        lines.append(f"{path}: {error.get('msg') or error['type']}")
+    return lines
+
+
+def _yaml_parse_location(
+    exc: Exception,
+) -> tuple[str, dict[str, EstimatorContextValue]]:
+    """Return the message suffix and detail keys for a PyYAML error's position.
+
+    PyYAML already knows the offending text and the line/column it sits on;
+    keeping only ``type(exc).__name__`` leaves the operator to find a stray
+    indent by eye in a file the tool has already pinpointed. Marks are 0-based,
+    and are reported 1-based so they match what an editor shows.
+
+    Returns empty values for a :class:`yaml.YAMLError` that carries no mark at
+    all — ``ReaderError`` for undecodable bytes is one — so the caller falls
+    back to the plain message rather than inventing a position.
+    """
+    problem = getattr(exc, "problem", None)
+    if not isinstance(exc, yaml.MarkedYAMLError) or not problem:
+        return "", {}
+    mark = exc.problem_mark
+    if mark is None:
+        return f" YAML parser reported: {problem}.", {"parse_error_problem": problem}
+    line = mark.line + 1
+    column = mark.column + 1
+    return (
+        f" Line {line}, column {column}: {problem}.",
+        {
+            "parse_error_problem": problem,
+            "parse_error_line": line,
+            "parse_error_column": column,
+        },
+    )
+
+
 def _detect_format(path: Path, *, input_name: str) -> str:
     suffix = path.suffix.lower()
     if suffix == ".json":
@@ -125,14 +173,16 @@ def read_and_parse_document(
             return json.loads(raw_bytes.decode("utf-8")), document
         return yaml.load(raw_bytes.decode("utf-8"), Loader=_YAML_LOADER), document
     except (UnicodeDecodeError, json.JSONDecodeError, yaml.YAMLError) as exc:
+        location_suffix, location_details = _yaml_parse_location(exc)
         raise InputLoadError(
-            f"Unable to parse {input_name} file.",
+            f"Unable to parse {input_name} file.{location_suffix}",
             input_name=input_name,
             path=path,
             stage=InputLoadStage.PARSE,
             details={
                 "format": format_name,
                 "parse_error_type": type(exc).__name__,
+                **location_details,
             },
             document=document,
         ) from exc
