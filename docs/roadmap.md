@@ -48,10 +48,14 @@ it is covered by golden-fixture and behavior tests (1600+ tests).
   Trusted Publishing, but until the first tagged release lands, installation is
   a git clone.
 - **No bundled qualification corpus.** Ingestion, validation, and calibration
-  are implemented, but each team must supply and govern its own
-  representative flight logs and acceptance evidence. Until a vehicle declares
-  `calibration_status: manufacturer_derived` or carries a fitted calibration
-  profile, `ENERGY_MODEL_UNCALIBRATED` blocks the operational `GO`.
+  are implemented — including phase energy coefficients fitted from observed
+  `battery_current_a` × `battery_voltage_v` — but each team must supply and
+  govern its own representative flight logs and acceptance evidence. Until a
+  vehicle declares `calibration_status: manufacturer_derived` or carries a
+  calibration profile with fitted *energy* coefficients,
+  `ENERGY_MODEL_UNCALIBRATED` blocks the operational `GO`. A trace without
+  battery telemetry yields kinematics only, and such a profile does not clear
+  the warning.
 - **Gust, visibility, and precipitation limits fail closed** — no built-in
   provider supplies those observations yet.
 
@@ -59,8 +63,7 @@ it is covered by golden-fixture and behavior tests (1600+ tests).
 
 Priorities, in rough order:
 
-1. Real-world accuracy: held-out validation on the calibration track, energy
-   coefficient fitting.
+1. Real-world accuracy: held-out validation on the calibration track.
 2. PX4 SITL behind the existing adapter contract; DJI wayline export and
    log ingestion behind the existing conversion and trace contracts.
 3. Route-action expressiveness (speed, payload, transitions) with QGC

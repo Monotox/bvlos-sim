@@ -21,8 +21,11 @@ $ bvlos-sim estimate alpine_mission.yaml quadplane_v1.yaml --format checklist
 ◌ Geofence clearance        N/A    not evaluated
 ✓ Landing-zone coverage     PASS   reachable zone found at all 166 checked state(s)
 ◌ Resource availability     N/A    not evaluated
+◌ Link availability         N/A    not evaluated
+◌ Obstacle clearance        N/A    not evaluated
 ✓ Weather limits            PASS   worst wind 3.55 m/s at leg 3 (rtl)
 ✓ RTH reserve               PASS   reserve intact for RTH from all 4 leg(s)
+◌ Ground risk class         N/A    not evaluated
   Warnings                  1      ENERGY_MODEL_UNCALIBRATED
 
 Status: NO-GO
@@ -81,10 +84,16 @@ uv run python bvlos_sim/scripts/fetch_all.py <lat> <lon> --output-dir assets/
 # prints the assets: block to paste into your mission YAML
 ```
 
-Ask what battery the mission actually needs:
+Ask what battery the mission actually needs. The vehicle must declare
+`energy.battery_specific_energy_wh_per_kg` and
+`energy.battery_excluded_operating_mass_kg` so a candidate pack's mass feeds
+back into the power model — without both, the command exits `11`:
 
 ```bash
-uv run bvlos-sim size-battery mission.yaml vehicle.yaml --margin 20
+uv run bvlos-sim size-battery \
+  examples/real_world/alpine_infeasible.yaml \
+  examples/real_world/quadplane_small_battery_sizing.yaml --margin 20
+# Minimum feasible capacity: 132.0 Wh   (with 20 % safety margin: 158.4 Wh)
 ```
 
 Test contingencies — inject a lost link at a waypoint and assert the divert
@@ -104,7 +113,7 @@ uv run bvlos-sim calibrate vehicle.yaml trace.json --format json -o cal.json
 uv run bvlos-sim estimate mission.yaml vehicle.yaml --calibration cal.json
 ```
 
-Seventeen commands cover estimation, batch runs, Monte Carlo diagnostics,
+Eighteen commands cover estimation, batch runs, Monte Carlo diagnostics,
 SORA 2.5 pre-assessment, QGroundControl import/export, and ArduPilot SITL
 evidence — the [CLI reference](./docs/cli.md) documents every one, with exit
 codes. Outputs are versioned JSON envelopes plus Markdown, one-line summary,

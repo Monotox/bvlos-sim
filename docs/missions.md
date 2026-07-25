@@ -15,7 +15,9 @@ stability but not consumed by the estimator yet (for example
 `defaults.hover_speed_mps`, `assets.comms_coverage_file`, and
 `mission.policy.lost_link_policy` as a named policy) — never treat them as
 enforced. Every YAML example on this page passes `--validate-only` exactly as
-written; a regression test keeps it that way.
+written, raises no warning this page does not explain, and — composed together
+over the repository's reference assets — reaches `GO`. A regression test
+(`tests/test_docs_examples.py`) keeps all three true.
 
 ## Mission (`mission.v7`)
 
@@ -90,13 +92,17 @@ no longer force `NO-GO`. Unlisted warnings keep blocking. Because the
 acceptance lives in the mission file, it is versioned and reviewed with the
 mission, not slipped in on a command line.
 
-!!! warning "Two codes cannot be accepted"
+!!! warning "Four codes cannot be accepted"
 
     `MAX_WIND_EXCEEDED` and `RESERVE_BELOW_FAILSAFE_ABORT_THRESHOLD` report that
-    a limit the **vehicle profile itself declares** was exceeded. Listing either
-    one is a schema error, because a mission file must not be able to sign off
-    the aircraft's own envelope. Fix the mission or correct the vehicle profile
-    instead.
+    a limit the **vehicle profile itself declares** was exceeded, and
+    `VEHICLE_WIND_ENVELOPE_UNDECLARED` reports that the wind limit is missing
+    entirely, so the same envelope cannot be checked at all.
+    `GROUND_RISK_FOOTPRINT_INVALID` reports that the mission's own
+    `sora.ground_risk_footprint` fails its invariants. Listing any of the four
+    is a schema error, because a mission file must not be able to sign off the
+    aircraft's own envelope or waive the check on evidence it declares itself.
+    Fix the mission or correct the vehicle profile instead.
 
 All constraints fail closed. `max_gust_mps`, `min_visibility_m`, and
 `max_precipitation_mm_h` are accepted, but no built-in provider supplies those
@@ -149,11 +155,23 @@ assets:
 Relative paths resolve from the mission file's directory. All assets are
 offline files — core execution performs no live lookups; data quality and
 freshness are the operator's responsibility. Fetch real data with the bundled
-scripts (`uv sync --extra scripts`, then `bvlos_sim/scripts/fetch_all.py <lat> <lon>` or
-the individual `fetch_terrain.py` / `fetch_wind.py` / `fetch_landing_zones.py`
-/ `fetch_geofences.py` / `fetch_population.py`); see
-[`examples/real_world/`](https://github.com/Monotox/bvlos-sim/blob/main/examples/real_world/README.md) for a complete
-pre-fetched area.
+scripts (`uv sync --extra scripts` first):
+
+| Script | Produces | Notes |
+|---|---|---|
+| `fetch_all.py <lat> <lon>` | terrain + wind + landing zones | Convenience wrapper over the three below; prints the `assets:` block |
+| `fetch_terrain.py` | `terrain_file` | SRTM; use `--void-policy interpolate` over water |
+| `fetch_wind.py` | `wind_grid_file` | Open-Meteo forecast bands, metres AMSL |
+| `fetch_landing_zones.py` | `landing_zones_file` | OSM aeroway features via Overpass |
+| `fetch_geofences.py` | `geofences_file` | OpenAIP (complete) or Overpass (way-based only) |
+| `fetch_obstacles.py` | `obstacles_file` | OSM towers, masts, cranes, and power lines via Overpass; requires `--base-altitude-amsl-m` because OSM height tags are AGL and `properties.height_m` must be AMSL |
+| `fetch_population.py` | `population_grid_file` | Diagnostic grid only — the `sora` command needs `build_population_grid.py` |
+
+`fetch_all.py` covers three of the seven; geofences, obstacles, and population
+are separate runs. `fetch_obstacles.py` is the one that fills the `obstacle`
+evidence category — see [the evidence table](#evidence-categories-and-the-inputs-that-satisfy-them).
+See [`examples/real_world/`](https://github.com/Monotox/bvlos-sim/blob/main/examples/real_world/README.md)
+for a complete pre-fetched area.
 
 **Terrain** (`terrain-grid.v1`) — uniform elevation grid, bilinear
 interpolation:
@@ -239,7 +257,8 @@ characteristic_dimension_m: 1.0   # wingspan / rotor diameter / max tip distance
 mass:
   empty_kg: 8.0
   max_takeoff_kg: 12.0
-  operating_mass_kg: 11.0         # enables mass-scaled power when reference_mass_kg is set
+  operating_mass_kg: 11.0         # setting this REQUIRES energy.reference_mass_kg
+                                  # and energy.reference_density_kgm3 below
 
 performance:
   cruise_speed_mps: 18.0
@@ -248,7 +267,8 @@ performance:
   climb_rate_mps: 3.0
   descent_rate_mps: 2.0
   turn_radius_m: 80.0
-  max_wind_mps: 10.0              # exceeding emits a GO-blocking, non-waivable warning
+  max_wind_mps: 10.0              # exceeding it, or omitting it, emits a
+                                  # GO-blocking, non-waivable warning
   max_crab_angle_deg: 35.0
   max_station_keep_wind_mps: 8.0
 
@@ -259,6 +279,10 @@ energy:
   hover_power_w: 1200.0           # required for hover-capable loiter
   climb_power_w: 1500.0           # falls back to cruise_power_w when omitted
   # descent_power_w: 400.0        # same fallback
+  reference_mass_kg: 11.0         # all-up mass the power values were measured at
+  reference_density_kgm3: 1.225   # air density they were measured at
+  battery_specific_energy_wh_per_kg: 225.0    # size-battery only; see below
+  battery_excluded_operating_mass_kg: 8.0     # size-battery only; see below
 
 failsafe:
   low_battery_warn_percent: 30
@@ -272,7 +296,8 @@ capabilities:
 # manufacturer_derived | placeholder_values | log_calibrated.
 # Anything but the first or last — including omitting the field — raises
 # ENERGY_MODEL_UNCALIBRATED, which blocks GO. `--calibration` stamps
-# log_calibrated for you when it applies a fitted profile.
+# log_calibrated for you, but only when the profile carries fitted *energy*
+# coefficients; a profile that fits kinematics alone leaves the status as-is.
 calibration_status: placeholder_values
 
 metadata:
@@ -296,16 +321,117 @@ usable-state-of-charge scaling; they are closed-form pre-calibration aids, not
 a substitute for fitting against your own flight logs with
 [`calibrate`](cli.md#calibrate).
 
+!!! warning "`mass.operating_mass_kg` needs both reference conditions"
+
+    `mass.operating_mass_kg` is the mass the power values get scaled *to*, and
+    scaling needs the conditions they were measured *at*. Setting it while
+    either `energy.reference_mass_kg` or `energy.reference_density_kgm3` is
+    missing raises `ENERGY_REFERENCE_CONDITIONS_MISSING`: the mission runs, the
+    scaling silently falls back to unadjusted phase power, and the warning
+    blocks `GO`. Either set all three, or set none of them — leaving
+    `operating_mass_kg` out is a complete, valid profile. `reference_mass_kg`
+    on its own is *not* enough; the density is required too.
+
+`energy.battery_specific_energy_wh_per_kg` (pack-level Wh/kg) and
+`energy.battery_excluded_operating_mass_kg` (all-up mission mass without the
+swappable pack, which must be ≥ `mass.empty_kg`) are consumed only by
+[`size-battery`](cli.md#size-battery), which needs both to feed a candidate
+pack's mass back into the power model. Omit either and the command exits `11`
+with `Battery sizing requires capacity-mass feedback inputs`. They do not
+affect `estimate`. `size-battery` also refuses any vehicle that declares
+`resource_systems`, because it sizes the legacy `vehicle.energy` battery only.
+
+### Resource systems
+
 Optional `resource_systems` replace the battery-only energy view: the mission
-is resource-feasible when at least one configured system (`onboard_battery`,
-`external_power` with `continuous_power_w`/`max_route_distance_m`/
-`max_route_time_s`/`max_tether_length_m`, or `hybrid`) is feasible, RTH demand
-included. `fuel`, `hydrogen`, and `other` are accepted but currently
-unsupported.
+is resource-feasible when at least one configured system is feasible, RTH
+demand included, and the selected system is the feasible one with the lowest
+`priority`. Configuring the block is also what supplies the `resource` evidence
+category — without it that row reads `N/A` and blocks `GO`.
+
+```yaml
+resource_systems:
+  - resource_id: fiber-power-primary   # required; [A-Za-z0-9][A-Za-z0-9_-]*
+    kind: external_power               # onboard_battery | external_power | hybrid
+    priority: 0                        # lower wins; default 0
+    continuous_power_w: 2000.0         # REQUIRED for external_power and hybrid
+    delivery: optical_fiber            # generic | tethered | optical_fiber; documentation only
+    max_tether_length_m: 2500.0        # max horizontal distance from planned_home
+    max_route_time_s: 900.0
+    # max_route_distance_m: 20000.0    # total route path distance ceiling
+
+  - resource_id: onboard-battery-backup
+    kind: onboard_battery
+    priority: 1
+    battery_capacity_wh: 900.0         # NOTE: battery_capacity_wh, not capacity_wh.
+                                       # Omit to inherit vehicle.energy.battery_capacity_wh
+    reserve_percent: 25.0              # omit to inherit the mission/vehicle reserve policy
+```
+
+`resource_id` and `kind` are the only required keys; `continuous_power_w` is
+additionally required for `external_power` and `hybrid` and rejected as missing
+at schema load otherwise. `battery_capacity_wh` and `reserve_percent` apply to
+`onboard_battery` and `hybrid` only. `delivery` is recorded for the report and
+always ignored by feasibility. `fuel`, `hydrogen`, and `other` are accepted by
+the schema but currently unsupported, so a system declaring one of them is
+evaluated as infeasible rather than approximated.
+
+When `resource_systems` is present, `result.energy` still reports the legacy
+battery-only view, and battery-capacity and RTH-reserve gating move to the
+resource check — which is why the checklist row changes from `RTH reserve` to
+`RTH feasibility` for these vehicles.
 
 Community profiles for real aircraft live in
 [`examples/vehicles/community/`](https://github.com/Monotox/bvlos-sim/blob/main/examples/vehicles/community/README.md).
 Validate any profile against your own logs before operational use.
+
+## Evidence categories and the inputs that satisfy them
+
+A `NO-GO` verdict ends with a `Blocked by:` line naming *categories*, not
+fields:
+
+```text
+Blocked by: missing evidence (geofence, resource, link, obstacle, ground_risk); blocking warnings (ENERGY_MODEL_UNCALIBRATED) — the checklist is fail-closed
+```
+
+Each category is `N/A` until its input exists. This table maps every category
+to the input that fills it. Rows were derived by removing one input at a time
+from
+[`examples/missions/pipeline_demo_001_go.yaml`](https://github.com/Monotox/bvlos-sim/blob/main/examples/missions/pipeline_demo_001_go.yaml)
++ [`examples/vehicles/quadplane_v1_complete.yaml`](https://github.com/Monotox/bvlos-sim/blob/main/examples/vehicles/quadplane_v1_complete.yaml)
+and reading `operational_readiness.missing_evidence` back out of the JSON
+envelope.
+
+| Category | What fills it | Also needed to actually pass |
+|---|---|---|
+| `energy` | always evaluated — `vehicle.energy` is mandatory | — |
+| `geofence` | `assets.geofences_file` | ≥ 1 zone; an empty collection raises `GEOFENCE_ZERO_ZONES`, and zones that all sit beyond the aircraft's reach raise `GEOFENCE_COVERAGE_MISSING`. Both block `GO` |
+| `landing_zone` | `assets.landing_zones_file` | zone surface altitude, from `properties.altitude_amsl_m` or terrain coverage |
+| `resource` | vehicle `resource_systems` (≥ 1 entry) | at least one system feasible, RTH demand included |
+| `link` | mission `link_systems` (≥ 1 entry) | `required: false` on every link still satisfies the category |
+| `obstacle` | `assets.obstacles_file`, **or** `constraints.min_terrain_clearance_m` with `assets.terrain_file` | an empty obstacle file, or `min_obstacle_clearance_m` set with no obstacle file, raises `OBSTACLE_ZERO_FEATURES`; obstacles that all sit beyond the aircraft's reach raise `OBSTACLE_COVERAGE_MISSING`. Both block `GO`. Terrain clearance alone satisfies the category silently — it proves nothing about masts or towers, so fetch obstacles with `fetch_obstacles.py` |
+| `weather` | `constraints.max_wind_mps` **or** `constraints.max_crosswind_mps`, **and** a configured wind source | the wind source must be non-zero: `assets.wind_grid_file`, `estimation.wind_layers`, or non-zero `estimation.wind_east_mps`/`wind_north_mps`. A zero constant wind counts as *no* source |
+| `rth` | `planned_home` — mandatory, so this is never missing | every timeline point feasible |
+| `ground_risk` | `assets.population_grid_file` **and** `vehicle.characteristic_dimension_m` | `estimate` accepts any loadable grid, including an unversioned diagnostic one; only the `sora` command demands `population-grid.v2` with provenance |
+| `ground_risk_footprint` | `sora.ground_risk_footprint` with a positive total buffer | the footprint must survive the same validity rules the `sora` command applies, or `GROUND_RISK_FOOTPRINT_INVALID` blocks `GO` |
+
+!!! warning "Wind assets alone do not satisfy `weather`"
+
+    The intuitive guess — supply a wind grid and the weather row lights up — is
+    wrong, and it is the single most common reason `weather` stays `N/A` on an
+    otherwise complete mission. The check needs a *limit* to test against as
+    well as an observation to test: with `assets.wind_grid_file` but no
+    `max_wind_mps`/`max_crosswind_mps`, `weather` is missing evidence; with the
+    constraint but no wind source, it is missing too. Both, or neither.
+
+Missing evidence and a failed check are different states. A category that was
+never evaluated is `N/A` and blocks `GO` because nothing was proven; a category
+that was evaluated and failed reports `FAIL` with a code. Both give `NO-GO` and
+exit `10`. Two opt-outs exist and no others: `--engineering-only` trades the
+whole gate for a computational verdict, and
+[`constraints.accepted_warning_codes`](#constraints) waives named warnings
+only — never missing evidence. Neither suppresses the structured
+`operational_readiness` verdict in the JSON envelope.
 
 ## Scenarios (`scenario.v1`)
 

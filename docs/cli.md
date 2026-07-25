@@ -26,6 +26,14 @@ envelope) like any other load failure. Only genuine command-line usage errors
 — an unknown flag or a missing required argument — exit `2` from the argument
 parser.
 
+Failures are machine-readable on **stdout**: the estimator commands emit their
+result envelope with an `error` status, and the commands without an envelope —
+`migrate` included — emit a `{"command", "status", "message"}` JSON error
+object. `batch`, `convert` and `export` are the remaining exceptions: they
+still print load failures as plain text on stderr. `estimate` reports the
+failing input path exactly as it was given on the command line, so identical
+inputs produce an identical envelope from any checkout directory.
+
 Per-command behavior:
 
 | Command | `0` | `10` | `11` | `12` | `13` | Notes |
@@ -41,7 +49,7 @@ Per-command behavior:
 | `calibrate`    |  ✓  |      |  ✓   |      |  ✓   | Fitted profile is in the body. |
 | `compare`      |  ✓  |  ✓   |  ✓   |  ✓   |  ✓   | `10` drifted/failed; `12` for a contract-only bundle. |
 | `convert`      |  ✓  |      |  ✓   |  ✓   |  ✓   | Missing `--vehicle-profile` and parse errors are `11`; a lossy conversion without `--allow-lossy` is `12`. |
-| `migrate`      |  ✓  |      |  ✓   |      |      | Legacy input that cannot be migrated is `11`. |
+| `migrate`      |  ✓  |      |  ✓   |      |  ✓   | Legacy input that cannot be migrated is `11`; an unexpected write/adapter failure is `13`. |
 | `export`       |  ✓  |      |  ✓   |      |  ✓   | Mission load / exportability failures are `11`. |
 | `ingest-log`   |  ✓  |      |  ✓   |      |  ✓   | Unknown/oversized logs and missing readers are `11`. |
 | `sitl`         |  ✓  |      |  ✓   |      |  ✓   | Input failures are `11`; live adapter/timeout failures are `13`. |
@@ -55,8 +63,11 @@ Two rules hold everywhere:
   `scenario`, and `batch` apply the fail-closed operational readiness gate for
   JSON, Markdown, summary, checklist, profile, sensitivity, GeoJSON, KML, and
   CSV alike. `--engineering-only` opts out of the gate for non-operational
-  analysis; the JSON envelope still records the structured
-  `operational_readiness` verdict.
+  analysis: on `estimate` it forgives *missing evidence* and nothing else — a
+  check that ran and failed, or a [non-waivable warning](#warnings), still
+  exits `10`; on `scenario` and `batch` it still bypasses the whole verdict.
+  The JSON envelope always records the structured `operational_readiness`
+  verdict.
 - **`--output` writes are atomic** (temp file, then `os.replace`). An
   interrupted run never leaves a truncated file.
 
@@ -90,11 +101,11 @@ Deterministic mission estimation and static feasibility checks.
 |------|---------|-------------|
 | `--format` | `json` | `json`, `markdown`, `summary`, `checklist`, `profile`, `sensitivity`, `ground-risk`, `geojson`, `kml` |
 | `--output`, `-o` | stdout | Write the artifact to a file |
-| `--engineering-only` | off | Exit `0` on computational feasibility despite missing operational evidence |
+| `--engineering-only` | off | Exit `0` on computational feasibility despite missing operational evidence; failed checks and non-waivable warnings still exit `10` |
 | `--fidelity` | `v1` | `v2` adds turn arcs and fixed-wing circular loiter |
 | `--wind-layer` | — | `ALT:EAST:NORTH` altitude-banded wind; repeatable |
 | `--max-segment-length-m` | — | Sample straight legs at bounded intervals (works in v1 and v2) |
-| `--calibration` | — | Apply a `calibration-profile.v1` artifact |
+| `--calibration` | — | Apply a `calibration-profile.v2` artifact |
 
 ```bash
 uv run bvlos-sim estimate \
@@ -161,7 +172,7 @@ assertions, lost-link policies) is documented in
 
 Multiple estimate, scenario, or propagate runs from one `batch.v1` manifest.
 
-**Usage:** `bvlos-sim batch MANIFEST [--output-dir DIR] [--format FMT]`
+**Usage:** `bvlos-sim batch MANIFEST [--format FMT] [--output-dir DIR]`
 
 ```yaml
 format_version: "batch.v1"
@@ -199,8 +210,14 @@ runs are diagnostic and never exit `10`.
 (`estimator-envelope.v10`, `scenario-report.v3`, or `stochastic-envelope.v2`).
 `--format` selects `json`, `markdown`, or `summary` for any run type; the
 route-shaped formats `geojson`, `kml`, `checklist`, and `profile` are
-estimate-only. `--format csv` emits a comma-separated table to stdout, with
-columns matching the run type.
+estimate-only.
+
+Only two formats render to stdout: `summary` (the default run table) and `csv`
+(the same table comma-separated, columns matching the run type). Every other
+format is a per-run *file*, so it requires `--output-dir` — asking for one
+without a directory exits `11` with an error object rather than quietly
+printing the summary table. When `--output-dir` is set, stdout keeps the run
+table and the artifacts go to the directory.
 
 ## sample
 
@@ -299,17 +316,26 @@ mission/vehicle hashes do not match the supplied inputs is rejected (`11`).
 
 ## calibrate
 
-Fit a calibration profile from observed flights: `cruise_speed_mps`,
-`climb_rate_mps`, `descent_rate_mps`, and `max_station_keep_wind_mps`, each
-with observed range, spread, sample count, and provenance. Energy coefficients
-are not yet fit; parameters with no supporting samples are listed in `notes`,
-never fabricated.
+Fit a calibration profile from observed flights. Kinematics — `cruise_speed_mps`,
+`climb_rate_mps`, `descent_rate_mps`, `max_station_keep_wind_mps` — and the phase
+energy coefficients — `hover_power_w`, `cruise_power_w`, `climb_power_w`,
+`descent_power_w`, derived from observed `battery_current_a` x
+`battery_voltage_v` — each with observed range, spread, sample count, and
+provenance. Parameters with no supporting samples are listed in `notes`, never
+fabricated.
 
 **Usage:** `bvlos-sim calibrate VEHICLE TRACE... [--format markdown|json]`
 
-Apply the resulting `calibration-profile.v1` artifact anywhere with
+Apply the resulting `calibration-profile.v2` artifact anywhere with
 `--calibration PATH` (`estimate`, `scenario`, `validate`). It overrides only
 the fitted fields, and its `base_vehicle_id` must match the vehicle.
+
+Only the **energy** coefficients answer `ENERGY_MODEL_UNCALIBRATED`. A trace
+without battery telemetry yields none of them, and the resulting profile leaves
+the energy model uncalibrated rather than appearing to answer it — so a profile
+that fits kinematics alone will not clear that warning or unblock a `GO`.
+`calibration-profile.v1` artifacts still load; they carry no energy coefficients
+and are treated accordingly.
 
 ## ingest-log
 
@@ -379,6 +405,20 @@ Migration refuses semantic guesses: SORA 2.0 blocks, applied legacy
 mitigation declarations, and ambiguous classifications require operator
 reassessment instead of silent relabeling.
 
+A refusal — an unreadable file, an unsupported `schema_version`, or a payload
+needing operator reassessment — exits `11` and prints the same JSON error
+object as every other command on stdout:
+
+```json
+{
+  "command": "migrate",
+  "status": "error",
+  "message": "unsupported mission schema_version 'mission.v5'"
+}
+```
+
+An unexpected failure while writing exits `13` with the same shape.
+
 ## sitl / compare
 
 Build SITL evidence bundles and compare them against deterministic
@@ -429,6 +469,12 @@ Print every supported input and output contract version plus the tool version
 as canonical JSON, without loading any file. Alias: `contracts`. Use it to pin
 compatibility from a backend instead of parsing versions off an envelope.
 
+`tool_version` — here and in every envelope's provenance — is this checkout's
+`pyproject.toml` version when running from source, and the installed
+distribution metadata otherwise. A vendored deployment (`pip install
+--target`, a Lambda layer, a PEX) reports the vendored package's own version,
+never the host application's.
+
 ## bump
 
 Developer-only release tool (absent from published wheels): bumps the version
@@ -466,19 +512,27 @@ Most can be accepted per mission via `constraints.accepted_warning_codes` (see
 [Missions and vehicles](missions.md#constraints)): acknowledged codes stay in
 every artifact but stop blocking `GO`; any unlisted warning still blocks.
 
-Two cannot. `MAX_WIND_EXCEEDED` and `RESERVE_BELOW_FAILSAFE_ABORT_THRESHOLD`
-report that a limit the vehicle profile itself declares was exceeded, so
-listing either is a schema error rather than a waiver. They are marked
-**non-waivable** below.
+Four cannot. `MAX_WIND_EXCEEDED` and `RESERVE_BELOW_FAILSAFE_ABORT_THRESHOLD`
+report that a limit the vehicle profile itself declares was exceeded, and
+`VEHICLE_WIND_ENVELOPE_UNDECLARED` reports that the wind limit is absent, so
+the same envelope cannot be checked at all;
+`GROUND_RISK_FOOTPRINT_INVALID` reports that evidence the mission itself
+declares fails its own invariants. Listing any of them is a schema error
+rather than a waiver, `--engineering-only` does not forgive them either, and
+they are marked **non-waivable** below.
 
 | Code | Meaning |
 |------|---------|
 | `MAX_WIND_EXCEEDED` | **Non-waivable.** Leg wind exceeds `vehicle.performance.max_wind_mps` (not enforced as a hard limit). |
+| `VEHICLE_WIND_ENVELOPE_UNDECLARED` | **Non-waivable.** Wind was evaluated but `vehicle.performance.max_wind_mps` is absent, so the aircraft's wind envelope is unverifiable rather than satisfied. |
 | `RESERVE_BELOW_FAILSAFE_ABORT_THRESHOLD` | **Non-waivable.** Predicted landing reserve is below the autopilot abort threshold. |
+| `GROUND_RISK_FOOTPRINT_INVALID` | **Non-waivable.** The mission's declared `sora.ground_risk_footprint` is not usable as ground-risk evidence. |
 | `RESERVE_BELOW_FAILSAFE_WARN_THRESHOLD` | Predicted landing reserve is below the low-battery warning threshold. |
 | `GEOFENCE_EVALUATED_2D_ONLY` | At least one zone declares neither `floor_m` nor `ceiling_m`, so it is evaluated as an unbounded 2D column. Zones declaring either bound are altitude-constrained and do not raise this. |
 | `GEOFENCE_ZERO_ZONES` | A geofence file is configured but contains zero zones — the clearance check evaluated no airspace. |
+| `GEOFENCE_COVERAGE_MISSING` | Zones were loaded, but none lies inside the [route relevance envelope](#evidence-relevance) — the clearance check evaluated no airspace the mission can reach. |
 | `OBSTACLE_ZERO_FEATURES` | No obstacle was consulted: either the configured file contains zero obstacles, or `min_obstacle_clearance_m` is set with no `assets.obstacles_file` at all. |
+| `OBSTACLE_COVERAGE_MISSING` | Obstacles were loaded, but none lies inside the [route relevance envelope](#evidence-relevance) — the clearance check evaluated no vertical structure the mission can reach. |
 | `OBSTACLE_KEEP_OUT_NOT_CONFIGURED` | Every obstacle has zero radius and uncertainty and `min_obstacle_clearance_m` is unset, so the keep-out volume has no width. |
 | `DEPARTURE_TIME_MISSING` | A geofence has a time window but the mission has no `departure_time`; the zone is treated as always active. |
 | `DIVERT_ENERGY_TAS_ONLY` | A scenario divert estimate used TAS without wind correction. |
@@ -492,6 +546,77 @@ listing either is a schema error rather than a waiver. They are marked
 | `LOW_GROUNDSPEED_MARGIN` | Groundspeed within 10% of `min_groundspeed_mps`. |
 | `HIGH_CRAB_MARGIN` | Crab angle within 10% of `max_crab_angle_deg`. |
 | `HOVER_SPEED_USED_AS_STATION_KEEP_AUTHORITY` | `max_station_keep_wind_mps` unset; `hover_speed_mps` used as fallback. |
+
+### Evidence relevance
+
+Geofence and obstacle evidence is tested for *relevance*, not only for
+presence. The estimator builds a **route relevance envelope**: a circle centred
+on the route, with a radius covering the route itself plus the furthest the
+aircraft could ever get from it — `battery_capacity_wh / cruise_power_w` hours
+at `cruise_speed_mps`, the longest divert or return-to-home the vehicle is
+capable of. For obstacles the envelope is widened to at least the declared
+keep-out width (`min_obstacle_clearance_m` plus the obstacle's own `radius_m`
+and `uncertainty_m`) so a short-range aircraft still checks everything that can
+conflict with it.
+
+If no loaded zone or obstacle falls inside that envelope, the file is describing
+somewhere else, and `GEOFENCE_COVERAGE_MISSING` / `OBSTACLE_COVERAGE_MISSING`
+fire. One relevant feature is enough — a national fetch that happens to include
+the route is real evidence. The envelope is an outer bound on where the aircraft
+can be, not a proof that the file covers the whole route; it answers "is this
+evidence about this mission at all". This mirrors `TERRAIN_COVERAGE_MISSING` and
+`POPULATION_COVERAGE_MISSING`, which fail closed when their grids do not cover
+the route.
+
+## Failure codes
+
+A failure stops the estimate and lands in the envelope's `failure.code`. The
+accompanying `failure.kind` selects the exit code — `infeasible` → `10`,
+`invalid_input` → `11`, `unsupported` → `12` — and a few codes carry different
+kinds depending on where they are raised, so read the kind from the envelope
+rather than assuming it from the code. Unlike a warning, no mission file can
+accept a failure.
+
+| Code | Meaning |
+|------|---------|
+| `UNSUPPORTED_ALTITUDE_REFERENCE_TERRAIN` | `altitude_reference: terrain` was used with no terrain provider configured. |
+| `TERRAIN_COVERAGE_MISSING` | The terrain grid has no coverage at a sampled route position, a landing-zone surface, or is absent while `min_terrain_clearance_m` is set. |
+| `POPULATION_COVERAGE_MISSING` | The population grid does not cover the assessed route footprint. |
+| `SORA_INPUT_UNSUPPORTED` | The SORA assessment needs an input the mission or vehicle does not supply in a supported form (unsupported version, missing `max_speed_mps`, invalid assessment buffer). |
+| `UNSUPPORTED_LOITER_FOR_VEHICLE_CLASS` | Station-keep loiter was requested for a vehicle without hover capability. |
+| `MISSING_REQUIRED_SPEED_PROFILE` | No speed source resolves for a leg: no TAS for transit, RTH or divert, no station-keep authority, or no `turn_radius_m` for fixed-wing loiter. |
+| `INVALID_SPEED_PROFILE` | A resolved speed or angle limit is out of range — non-positive TAS, non-positive `min_groundspeed_mps`, `max_crab_angle_deg` outside 0–90. |
+| `INVALID_ENERGY_MODEL` | A `vehicle.energy` power value is not greater than zero. |
+| `INVALID_ENERGY_POLICY` | A reserve percentage is outside 0–100. |
+| `INVALID_MISSION_PROFILE` | The route cannot be expanded: a missing `altitude_m`, half-specified `lat`/`lon`, `loiter_time` without `loiter_time_s`, a capability the vehicle lacks, or a `vehicle_profile` that does not match the vehicle. |
+| `WIND_TRIANGLE_NO_SOLUTION` | The wind triangle has no solution: wind exceeds the achievable airspeed. |
+| `CRAB_ANGLE_LIMIT_EXCEEDED` | Required crab angle exceeds `max_crab_angle_deg`. |
+| `GROUNDSPEED_NON_POSITIVE` | The solved groundspeed is zero or negative. |
+| `GROUNDSPEED_BELOW_MIN` | The solved groundspeed is below `min_groundspeed_mps`. |
+| `STATION_KEEP_INFEASIBLE_WIND` | Loiter dwell wind exceeds the station-keep authority. |
+| `INSUFFICIENT_ENERGY` | The route needs more energy than the pack delivers. |
+| `RESERVE_BELOW_THRESHOLD` | Reserve at landing is below the required threshold. |
+| `RTH_RESERVE_BELOW_THRESHOLD` | Return-to-home reserve drops below the threshold at some point on the route. |
+| `MISSING_ENERGY_MODEL` | A required `vehicle.energy` field is absent, or an energy estimate a later check needs was never produced. |
+| `UNSUPPORTED_PHASE_ENERGY_MODEL` | A leg phase has no deterministic energy model. |
+| `RESOURCE_FEASIBILITY_FAILED` | No configured resource system can support the mission. |
+| `LINK_FEASIBILITY_FAILED` | No configured link system covers the route. |
+| `ROUTE_ENTERS_FORBIDDEN_ZONE` | The flown path enters a `forbidden` geofence zone while it is active. |
+| `ROUTE_EXITS_REQUIRED_ZONE` | The flown path leaves a `required` geofence zone. |
+| `ASSET_LOAD_ERROR` | A referenced asset file could not be read or parsed. |
+| `INVALID_GEOMETRY` | A loaded geometry is invalid, or a path could not be materialized — an unsampleable route, a turn radius with no connected tangent arc, or a timing loop that did not converge. |
+| `UNSUPPORTED_GEOMETRY_TYPE` | A geofence or obstacle geometry type is not supported. |
+| `NO_REACHABLE_LANDING_ZONE` | No landing zone is reachable from an evaluated route state. |
+| `LANDING_ZONE_REACHABLE_BUT_BELOW_RESERVE` | The nearest landing zone is reachable only by spending the landing reserve. |
+| `UNSUPPORTED_LANDING_ZONE_GEOMETRY` | A landing-zone geometry type is not supported. |
+| `ALL_LANDING_ZONES_UNAVAILABLE` | Every landing zone is marked unavailable at an evaluated route state. |
+| `UNKNOWN_LANDING_ZONE_REFERENCE` | A scenario's `landing_zone_unavailable` names a zone id the mission does not configure. |
+| `WIND_LIMIT_EXCEEDED` | Sustained wind exceeds `constraints.max_wind_mps`. |
+| `GUST_LIMIT_EXCEEDED` | Gust speed exceeds `constraints.max_gust_mps`. |
+| `CROSSWIND_LIMIT_EXCEEDED` | Crosswind exceeds `constraints.max_crosswind_mps`. |
+| `WEATHER_DATA_UNAVAILABLE` | A configured weather minimum needs an observation the active provider does not supply. |
+| `OBSTACLE_CLEARANCE_VIOLATED` | A route segment violates the obstacle keep-out volume. |
+| `TERRAIN_CLEARANCE_VIOLATED` | A route segment violates `min_terrain_clearance_m`. |
 
 ## Python API
 

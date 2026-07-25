@@ -45,9 +45,11 @@ was acknowledged.
 
 The second opt-out has a floor. `MAX_WIND_EXCEEDED` and
 `RESERVE_BELOW_FAILSAFE_ABORT_THRESHOLD` report that a limit the vehicle
-profile itself declares was exceeded, and a mission file that could accept
-those would be waiving the aircraft's own envelope rather than a modeling
-caveat. The schema rejects them, so they always block.
+profile itself declares was exceeded, and `GROUND_RISK_FOOTPRINT_INVALID`
+reports that the mission's own declared ground-risk footprint fails its
+invariants. A mission file that could accept any of the three would be waiving
+the aircraft's own envelope, or the check on evidence it wrote itself, rather
+than a modeling caveat. The schema rejects them, so they always block.
 
 ## Scope — what a GO is and is not
 
