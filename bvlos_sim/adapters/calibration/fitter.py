@@ -8,7 +8,13 @@ trace/segmentation pairs always produce the same artifact.
 
 Core estimator formulas are untouched — this module only summarizes observed
 data into parameters. Parameters with no supporting samples are reported in
-``notes``, never fabricated. Energy coefficients are out of scope (Ticket 083).
+``notes``, never fabricated.
+
+Phase energy coefficients are fitted from observed electrical power
+(``battery_current_a`` x ``battery_voltage_v``) over the records of the phase
+each coefficient governs. They are the parameters ``ENERGY_MODEL_UNCALIBRATED``
+asks for; a trace without battery telemetry yields none of them, and the profile
+then leaves the energy model uncalibrated rather than appearing to answer it.
 """
 
 from __future__ import annotations
@@ -103,6 +109,10 @@ def fit_calibration_profile(
         _fit_climb_rate,
         _fit_descent_rate,
         _fit_station_keep_authority,
+        _fit_hover_power,
+        _fit_cruise_power,
+        _fit_climb_power,
+        _fit_descent_power,
     ):
         parameter = fit(inputs, dataset_version, notes)
         if parameter is not None:
@@ -290,8 +300,181 @@ def _fit_station_keep_authority(
 
 
 # ---------------------------------------------------------------------------
+# Energy coefficient fitters
+# ---------------------------------------------------------------------------
+
+
+def _fit_phase_power(
+    *,
+    parameter: CalibratedParameterName,
+    records: list[FlightTraceRecord],
+    dataset_version: str,
+    notes: list[str],
+    derivation: str,
+    missing_note: str,
+) -> CalibratedParameter | None:
+    """Summarize observed electrical power over ``records`` into one coefficient."""
+    samples = [
+        power
+        for power in (_electrical_power_w(record) for record in records)
+        if power is not None
+    ]
+    stats = _SampleStats.of(samples)
+    if stats is None:
+        notes.append(missing_note)
+        return None
+
+    altitudes = [record.alt_amsl_m for record in records if record.alt_amsl_m is not None]
+    return CalibratedParameter(
+        parameter=parameter,
+        fitted_value=stats.mean,
+        unit="W",
+        sample_count=stats.count,
+        confidence_low=stats.low,
+        confidence_high=stats.high,
+        spread=stats.spread,
+        calibration_dataset_version=dataset_version,
+        applicable_conditions=[_altitude_band(altitudes)] if altitudes else [],
+        derivation=derivation,
+    )
+
+
+def _fit_hover_power(
+    inputs: list[CalibrationInput],
+    dataset_version: str,
+    notes: list[str],
+) -> CalibratedParameter | None:
+    records: list[FlightTraceRecord] = []
+    for item in inputs:
+        records.extend(_station_keeping_records(item))
+    return _fit_phase_power(
+        parameter=CalibratedParameterName.HOVER_POWER_W,
+        records=records,
+        dataset_version=dataset_version,
+        notes=notes,
+        derivation=(
+            "mean electrical power (battery current x voltage) over loiter-dwell "
+            "records holding position"
+        ),
+        missing_note=(
+            "hover_power_w not fit: no loiter-dwell records holding position "
+            "(groundspeed < "
+            f"{LOITER_SPEED_MPS:.1f} m/s) carry both battery current and voltage."
+        ),
+    )
+
+
+def _fit_cruise_power(
+    inputs: list[CalibrationInput],
+    dataset_version: str,
+    notes: list[str],
+) -> CalibratedParameter | None:
+    records: list[FlightTraceRecord] = []
+    for item in inputs:
+        records.extend(_phase_records(item, _TRANSIT_PHASE))
+    return _fit_phase_power(
+        parameter=CalibratedParameterName.CRUISE_POWER_W,
+        records=records,
+        dataset_version=dataset_version,
+        notes=notes,
+        derivation=(
+            "mean electrical power (battery current x voltage) over transit-phase records"
+        ),
+        missing_note=(
+            "cruise_power_w not fit: no transit-phase records carry both battery "
+            "current and voltage."
+        ),
+    )
+
+
+def _fit_climb_power(
+    inputs: list[CalibrationInput],
+    dataset_version: str,
+    notes: list[str],
+) -> CalibratedParameter | None:
+    records: list[FlightTraceRecord] = []
+    for item in inputs:
+        records.extend(_trace_phase_records(item, _CLIMB_PHASES))
+    return _fit_phase_power(
+        parameter=CalibratedParameterName.CLIMB_POWER_W,
+        records=records,
+        dataset_version=dataset_version,
+        notes=notes,
+        derivation=(
+            "mean electrical power (battery current x voltage) over "
+            "takeoff/climb-phase records"
+        ),
+        missing_note=(
+            "climb_power_w not fit: no takeoff/climb-phase records carry both "
+            "battery current and voltage."
+        ),
+    )
+
+
+def _fit_descent_power(
+    inputs: list[CalibrationInput],
+    dataset_version: str,
+    notes: list[str],
+) -> CalibratedParameter | None:
+    records: list[FlightTraceRecord] = []
+    for item in inputs:
+        records.extend(_trace_phase_records(item, _DESCENT_PHASES))
+    return _fit_phase_power(
+        parameter=CalibratedParameterName.DESCENT_POWER_W,
+        records=records,
+        dataset_version=dataset_version,
+        notes=notes,
+        derivation=(
+            "mean electrical power (battery current x voltage) over "
+            "descent/landing-phase records"
+        ),
+        missing_note=(
+            "descent_power_w not fit: no descent/landing-phase records carry both "
+            "battery current and voltage."
+        ),
+    )
+
+
+# ---------------------------------------------------------------------------
 # Sample extraction helpers
 # ---------------------------------------------------------------------------
+
+
+def _electrical_power_w(record: FlightTraceRecord) -> float | None:
+    """Instantaneous electrical power draw, or None when telemetry is incomplete.
+
+    Non-positive products are discarded rather than averaged in: a zero or
+    negative sample means the pack was not sourcing (bench power, regeneration, a
+    dropped field), and folding those into a mean would understate the
+    coefficient the estimator budgets against.
+    """
+    if record.battery_current_a is None or record.battery_voltage_v is None:
+        return None
+    power = record.battery_current_a * record.battery_voltage_v
+    if power <= 0.0:
+        return None
+    return power
+
+
+def _station_keeping_records(item: CalibrationInput) -> list[FlightTraceRecord]:
+    """Loiter-dwell records where the vehicle was actually holding position."""
+    return [
+        record
+        for record in _phase_records(item, _LOITER_DWELL_PHASE)
+        if record.groundspeed_mps is not None
+        and record.groundspeed_mps < LOITER_SPEED_MPS
+    ]
+
+
+def _trace_phase_records(
+    item: CalibrationInput, phases: frozenset[TracePhase]
+) -> list[FlightTraceRecord]:
+    """Records inside segments labelled with any of ``phases``."""
+    selected: list[FlightTraceRecord] = []
+    for segment in item.segments.segments:
+        if segment.phase in phases:
+            selected.extend(_segment_records(item.trace.records, segment))
+    return selected
 
 
 def _phase_records(

@@ -7,7 +7,11 @@ unchanged — callers simply skip this seam.
 
 from __future__ import annotations
 
-from bvlos_sim.schemas.calibration import CalibrationProfile
+from bvlos_sim.schemas.calibration import (
+    ENERGY_PARAMETER_NAMES,
+    CalibrationProfile,
+    parameter_section,
+)
 from bvlos_sim.schemas.vehicle import VehicleProfile
 from bvlos_sim.schemas.vehicle_enums import CalibrationStatus
 
@@ -36,11 +40,11 @@ def apply_calibration(
     invariant (for example a calibrated cruise speed above ``max_speed_mps``)
     raises a ``ValidationError`` rather than producing an invalid vehicle.
 
-    Applying a profile that carries parameters also stamps
-    ``calibration_status`` as ``log_calibrated``: the coefficients now come from
-    a fitted flight trace, which is exactly what
-    ``ENERGY_MODEL_UNCALIBRATED`` asks for. An empty profile changes nothing,
-    so it must not clear the warning either.
+    Applying a profile stamps ``calibration_status`` as ``log_calibrated`` only
+    when the profile carries at least one *energy* coefficient. That warning is
+    about the power coefficients every energy figure rests on, so a profile that
+    fits kinematics alone — however well — does not answer it and must leave the
+    status untouched. An empty profile changes nothing either.
     """
     if calibration.base_vehicle_id != vehicle.vehicle_id:
         raise CalibrationMismatchError(
@@ -52,10 +56,12 @@ def apply_calibration(
         return vehicle
 
     data = vehicle.model_dump(mode="python")
-    performance = data["performance"]
     for record in calibration.parameters:
-        performance[record.parameter.value] = record.fitted_value
-    data["calibration_status"] = CalibrationStatus.LOG_CALIBRATED
+        data[parameter_section(record.parameter)][record.parameter.value] = (
+            record.fitted_value
+        )
+    if any(record.parameter in ENERGY_PARAMETER_NAMES for record in calibration.parameters):
+        data["calibration_status"] = CalibrationStatus.LOG_CALIBRATED
     return VehicleProfile.model_validate(data)
 
 

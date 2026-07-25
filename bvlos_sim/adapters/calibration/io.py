@@ -17,7 +17,10 @@ from bvlos_sim.adapters.io import (
     validate_mapping_root,
     validation_error_summary,
 )
-from bvlos_sim.schemas.calibration import CalibrationProfile
+from bvlos_sim.schemas.calibration import (
+    CALIBRATION_PROFILE_SCHEMA_VERSION,
+    CalibrationProfile,
+)
 from bvlos_sim.schemas.vehicle import VehicleProfile
 
 
@@ -25,6 +28,18 @@ def write_calibration_profile(profile: CalibrationProfile, path: Path) -> None:
     """Write a calibration profile to a JSON file with canonical formatting."""
     payload = profile.model_dump(mode="json")
     atomic_write_text(path, render_canonical_json(payload))
+
+
+def _upgraded_payload(payload: dict[str, object]) -> dict[str, object]:
+    """Accept a v1 profile by renaming its schema version.
+
+    v1's parameter set is a strict subset of v2's, so the upgrade changes nothing
+    else. A v1 profile carries no energy coefficients and therefore still leaves
+    the energy model uncalibrated — which is what it always meant.
+    """
+    if payload.get("schema_version") == "calibration-profile.v1":
+        return {**payload, "schema_version": CALIBRATION_PROFILE_SCHEMA_VERSION}
+    return payload
 
 
 def load_calibration_profile(
@@ -35,7 +50,9 @@ def load_calibration_profile(
     Raises InputLoadError on read, parse, or validation failure.
     """
     parsed, document = read_and_parse_document(path, input_name="calibration")
-    payload = validate_mapping_root(parsed, input_name="calibration", path=path)
+    payload = _upgraded_payload(
+        validate_mapping_root(parsed, input_name="calibration", path=path)
+    )
     try:
         return CalibrationProfile.model_validate(payload), document
     except ValidationError as exc:

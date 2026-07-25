@@ -6,10 +6,16 @@ narrow set of fitted performance parameters derived from observed flight data. I
 never replaces the base vehicle profile — the apply path copies the base vehicle
 and overrides only the matching fields.
 
-Fitted in v1: ``cruise_speed_mps``, ``climb_rate_mps``, ``descent_rate_mps``, and
-station-keep wind authority (``max_station_keep_wind_mps``). Phase energy
-coefficients are explicitly deferred until the energy model grows a fitting
-surface (Ticket 083 out of scope); they are not part of this schema.
+Kinematics fitted since v1: ``cruise_speed_mps``, ``climb_rate_mps``,
+``descent_rate_mps``, and station-keep wind authority
+(``max_station_keep_wind_mps``). v2 adds the phase energy coefficients
+(``hover_power_w``, ``cruise_power_w``, ``climb_power_w``, ``descent_power_w``),
+fitted from observed battery current and voltage.
+
+Only the energy coefficients answer ``ENERGY_MODEL_UNCALIBRATED``. A profile
+carrying kinematics alone is still useful, but it leaves the energy model
+uncalibrated and must not clear that warning — see
+``bvlos_sim.adapters.calibration.apply``.
 """
 
 from __future__ import annotations
@@ -19,20 +25,62 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-CALIBRATION_PROFILE_SCHEMA_VERSION = "calibration-profile.v1"
+CALIBRATION_PROFILE_SCHEMA_VERSION = "calibration-profile.v2"
+
+#: Versions this schema accepts on load. v1 profiles carry a strict subset of the
+#: v2 parameter set, so upgrading one is a version rename and nothing else.
+SUPPORTED_CALIBRATION_PROFILE_SCHEMA_VERSIONS = (
+    "calibration-profile.v1",
+    "calibration-profile.v2",
+)
+
+#: Vehicle profile sections a calibrated parameter can land in.
+PERFORMANCE_SECTION = "performance"
+ENERGY_SECTION = "energy"
 
 
 class CalibratedParameterName(StrEnum):
-    """Vehicle parameters the v1 fitter can calibrate.
+    """Vehicle parameters the fitter can calibrate.
 
-    Each value is the exact ``PerformanceProfile`` field name it overrides, so the
-    apply path needs no name translation.
+    Each value is the exact vehicle field name it overrides. Which section of the
+    vehicle profile that field lives in is resolved by ``parameter_section``, so
+    the apply path needs no name translation.
     """
 
     CRUISE_SPEED_MPS = "cruise_speed_mps"
     CLIMB_RATE_MPS = "climb_rate_mps"
     DESCENT_RATE_MPS = "descent_rate_mps"
     MAX_STATION_KEEP_WIND_MPS = "max_station_keep_wind_mps"
+    HOVER_POWER_W = "hover_power_w"
+    CRUISE_POWER_W = "cruise_power_w"
+    CLIMB_POWER_W = "climb_power_w"
+    DESCENT_POWER_W = "descent_power_w"
+
+
+_PARAMETER_SECTIONS: dict[CalibratedParameterName, str] = {
+    CalibratedParameterName.CRUISE_SPEED_MPS: PERFORMANCE_SECTION,
+    CalibratedParameterName.CLIMB_RATE_MPS: PERFORMANCE_SECTION,
+    CalibratedParameterName.DESCENT_RATE_MPS: PERFORMANCE_SECTION,
+    CalibratedParameterName.MAX_STATION_KEEP_WIND_MPS: PERFORMANCE_SECTION,
+    CalibratedParameterName.HOVER_POWER_W: ENERGY_SECTION,
+    CalibratedParameterName.CRUISE_POWER_W: ENERGY_SECTION,
+    CalibratedParameterName.CLIMB_POWER_W: ENERGY_SECTION,
+    CalibratedParameterName.DESCENT_POWER_W: ENERGY_SECTION,
+}
+
+#: Parameters that constitute an energy-model calibration. Fitting any of these
+#: is what ``ENERGY_MODEL_UNCALIBRATED`` asks for; the kinematic parameters are
+#: not a substitute.
+ENERGY_PARAMETER_NAMES = frozenset(
+    parameter
+    for parameter, section in _PARAMETER_SECTIONS.items()
+    if section == ENERGY_SECTION
+)
+
+
+def parameter_section(parameter: CalibratedParameterName) -> str:
+    """Return the vehicle profile section ``parameter`` overrides."""
+    return _PARAMETER_SECTIONS[parameter]
 
 
 class CalibratedParameter(BaseModel):
@@ -130,7 +178,7 @@ class CalibrationProfile(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    schema_version: Literal["calibration-profile.v1"] = Field(
+    schema_version: Literal["calibration-profile.v2"] = Field(
         description="Calibration profile schema version."
     )
     calibration_id: str = Field(
@@ -158,8 +206,13 @@ class CalibrationProfile(BaseModel):
 
 __all__ = [
     "CALIBRATION_PROFILE_SCHEMA_VERSION",
+    "ENERGY_PARAMETER_NAMES",
+    "ENERGY_SECTION",
+    "PERFORMANCE_SECTION",
+    "SUPPORTED_CALIBRATION_PROFILE_SCHEMA_VERSIONS",
     "CalibratedParameter",
     "CalibratedParameterName",
     "CalibrationProfile",
     "CalibrationProvenance",
+    "parameter_section",
 ]

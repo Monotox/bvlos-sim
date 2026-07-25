@@ -446,12 +446,12 @@ def _calibration(
 
 
 def _calibrated_param(
-    name: CalibratedParameterName, value: float
+    name: CalibratedParameterName, value: float, unit: str = "m/s"
 ) -> CalibratedParameter:
     return CalibratedParameter(
         parameter=name,
         fitted_value=value,
-        unit="m/s",
+        unit=unit,
         sample_count=1,
         confidence_low=value,
         confidence_high=value,
@@ -611,6 +611,8 @@ def test_cli_calibrate_json_emits_versioned_envelope() -> None:
         "cruise_speed_mps",
         "climb_rate_mps",
         "max_station_keep_wind_mps",
+        "climb_power_w",
+        "cruise_power_w",
     }
 
 
@@ -725,17 +727,116 @@ def test_calibration_is_recorded_in_envelope_provenance(tmp_path: Path) -> None:
 
 
 def test_apply_stamps_the_vehicle_as_log_calibrated() -> None:
-    """Fitted coefficients are exactly what ENERGY_MODEL_UNCALIBRATED asks for."""
+    """Fitted energy coefficients are what ENERGY_MODEL_UNCALIBRATED asks for."""
     vehicle = _vehicle()
     assert vehicle.calibration_status is CalibrationStatus.PLACEHOLDER_VALUES
 
     calibrated = apply_calibration(
         vehicle,
-        _calibration(_calibrated_param(CalibratedParameterName.CRUISE_SPEED_MPS, 20.0)),
+        _calibration(
+            _calibrated_param(CalibratedParameterName.CRUISE_POWER_W, 420.0, unit="W")
+        ),
     )
 
     assert calibrated.calibration_status is CalibrationStatus.LOG_CALIBRATED
+    assert calibrated.energy.cruise_power_w == 420.0
     assert vehicle.calibration_status is CalibrationStatus.PLACEHOLDER_VALUES
+
+
+def test_kinematics_only_calibration_does_not_clear_the_energy_warning() -> None:
+    """The warning is about power coefficients; fitting speeds does not answer it.
+
+    A profile can fit cruise speed perfectly and still leave every energy figure
+    resting on placeholder power draw, so it must not stamp log_calibrated.
+    """
+    vehicle = _vehicle()
+    calibrated = apply_calibration(
+        vehicle,
+        _calibration(_calibrated_param(CalibratedParameterName.CRUISE_SPEED_MPS, 20.0)),
+    )
+
+    assert calibrated.performance.cruise_speed_mps == 20.0
+    assert calibrated.calibration_status is CalibrationStatus.PLACEHOLDER_VALUES
+
+
+def test_v1_profile_loads_but_does_not_claim_energy_provenance(tmp_path: Path) -> None:
+    """A pre-v2 profile stays readable and keeps meaning exactly what it meant.
+
+    v1 could not express an energy coefficient, so upgrading one must not let it
+    clear a warning it never answered.
+    """
+    path = tmp_path / "legacy.json"
+    path.write_text(
+        json.dumps(
+            {
+                "schema_version": "calibration-profile.v1",
+                "calibration_id": "legacy-1",
+                "base_vehicle_id": "quadplane_v1",
+                "provenance": {
+                    "tool_version": "0.30.0",
+                    "calibration_dataset_version": "ds-legacy",
+                    "source_trace_ids": ["flight-a"],
+                },
+                "parameters": [
+                    {
+                        "parameter": "cruise_speed_mps",
+                        "fitted_value": 19.0,
+                        "unit": "m/s",
+                        "sample_count": 5,
+                        "confidence_low": 18.0,
+                        "confidence_high": 20.0,
+                        "spread": 0.5,
+                        "calibration_dataset_version": "ds-legacy",
+                        "derivation": "legacy fit",
+                    }
+                ],
+            }
+        )
+    )
+
+    profile, _ = load_calibration_profile(path)
+    assert profile.schema_version == CALIBRATION_PROFILE_SCHEMA_VERSION
+
+    calibrated = apply_calibration(_vehicle(), profile)
+    assert calibrated.performance.cruise_speed_mps == 19.0
+    assert calibrated.calibration_status is CalibrationStatus.PLACEHOLDER_VALUES
+
+
+def test_kinematics_only_profile_cannot_earn_a_go() -> None:
+    """End-to-end guard on the fail-open: no energy fit, no operational GO.
+
+    A hand-authored profile carrying one kinematic parameter used to stamp
+    log_calibrated and clear ENERGY_MODEL_UNCALIBRATED outright, turning a NO-GO
+    into a GO without a single power coefficient behind it.
+    """
+    vehicle, _ = load_vehicle(EXAMPLE_VEHICLE)
+    calibrated = apply_calibration(
+        vehicle,
+        _calibration(
+            _calibrated_param(CalibratedParameterName.CLIMB_RATE_MPS, 2.5),
+            base_vehicle_id=vehicle.vehicle_id,
+        ),
+    )
+
+    result = try_estimate_mission_distance_time(make_mission(), calibrated)
+    codes = {warning.code for warning in result.warnings}
+    assert WarningCode.ENERGY_MODEL_UNCALIBRATED in codes
+
+
+def test_energy_parameters_land_in_the_energy_section() -> None:
+    """Power coefficients override vehicle.energy, not vehicle.performance."""
+    calibrated = apply_calibration(
+        _vehicle(),
+        _calibration(
+            _calibrated_param(CalibratedParameterName.HOVER_POWER_W, 1100.0, unit="W"),
+            _calibrated_param(CalibratedParameterName.CLIMB_POWER_W, 1300.0, unit="W"),
+            _calibrated_param(CalibratedParameterName.DESCENT_POWER_W, 300.0, unit="W"),
+        ),
+    )
+
+    assert calibrated.energy.hover_power_w == 1100.0
+    assert calibrated.energy.climb_power_w == 1300.0
+    assert calibrated.energy.descent_power_w == 300.0
 
 
 def test_empty_calibration_does_not_clear_the_uncalibrated_warning() -> None:
