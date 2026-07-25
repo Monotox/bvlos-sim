@@ -4,6 +4,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 import math
 
+from bvlos_sim.estimator.core.constants import SECONDS_PER_HOUR
 from bvlos_sim.estimator.core.enums import (
     EnergyPowerSource,
     FailureCode,
@@ -32,8 +33,6 @@ from bvlos_sim.estimator.math.wind_triangle import solve_wind_triangle
 from bvlos_sim.schemas.vehicle import VehicleProfile
 from bvlos_sim.schemas.vehicle_energy import EnergyModel
 
-SECONDS_PER_HOUR = 3600.0
-
 _TRANSIT_POWER_PHASES = frozenset(
     {
         LegPhase.TRANSIT,
@@ -52,6 +51,15 @@ _INDUCED_POWER_SOURCES = frozenset(
 # Upper bound on emergency/RTH path sample spacing, independent of the transit
 # sampling option so a coarse transit setting cannot coarsen contingency energy.
 _EMERGENCY_SAMPLE_LENGTH_M = 100.0
+# Threshold on the cruise-power factor an omitted reference_density_kgm3 leaves
+# unapplied, presuming the omitted reference is sea-level ISA. Ten percent is
+# the materiality band this estimator already uses for its advisory margins
+# (GROUNDSPEED_WARNING_MARGIN, CRAB_ANGLE_WARNING_MARGIN), and it falls at
+# ~982 m AMSL — the altitude ticket 099 names as where real draw is materially
+# higher than the flat model predicts. Below it the unapplied correction is
+# smaller than the spread of the single-point cruise-power coefficient it
+# would be correcting, so a sea-level mission stays quiet.
+_DENSITY_SCALING_MATERIAL_MULTIPLIER = 1.10
 
 
 @dataclass(frozen=True)
@@ -195,13 +203,41 @@ def _warn_for_missing_energy_references(
     context: EstimationContext,
     energy_model: EnergyModel,
 ) -> None:
+    """Warn when the profile omits reference conditions the mission depends on.
+
+    Two independent things make a reference value load-bearing. Declaring
+    vehicle.mass.operating_mass_kg asks for the phase powers to be re-scaled,
+    which needs the mass and the density they were measured at. Flying high
+    enough for the ISA correction to bite makes reference_density_kgm3
+    load-bearing on its own: without it _density_power_multiplier returns None
+    and altitude has no effect on power whatsoever.
+
+    Keying the whole check on operating_mass_kg meant no shipped profile could
+    ever warn, because none declares it — so the missions the omission
+    mis-scales worst were exactly the ones that stayed silent. Measured on the
+    pipeline demo route flown from a 2500 m AMSL home with the shipped
+    quadplane profile: 45.394 Wh, against 52.935 Wh once
+    reference_density_kgm3: 1.225 is declared. A 16.6 % understatement, with
+    no warning either way.
+    """
+
     missing: list[str] = []
-    if context.vehicle.mass.operating_mass_kg is None:
-        return
-    if energy_model.reference_mass_kg is None:
-        missing.append("vehicle.energy.reference_mass_kg")
-    if energy_model.reference_density_kgm3 is None:
-        missing.append("vehicle.energy.reference_density_kgm3")
+    reasons: list[str] = []
+    if context.vehicle.mass.operating_mass_kg is not None:
+        reasons.append("vehicle.mass.operating_mass_kg is configured")
+        if energy_model.reference_mass_kg is None:
+            missing.append("vehicle.energy.reference_mass_kg")
+        if energy_model.reference_density_kgm3 is None:
+            missing.append("vehicle.energy.reference_density_kgm3")
+    if energy_model.reference_density_kgm3 is None and _density_scaling_is_material(
+        context
+    ):
+        reasons.append(
+            "the route reaches an altitude where the ISA density correction "
+            f"exceeds {(_DENSITY_SCALING_MATERIAL_MULTIPLIER - 1.0) * 100:.0f}%"
+        )
+        if "vehicle.energy.reference_density_kgm3" not in missing:
+            missing.append("vehicle.energy.reference_density_kgm3")
     if not missing:
         return
 
@@ -209,15 +245,36 @@ def _warn_for_missing_energy_references(
         EstimatorWarning(
             code=WarningCode.ENERGY_REFERENCE_CONDITIONS_MISSING,
             message=(
-                "vehicle.mass.operating_mass_kg is configured but "
-                f"{', '.join(missing)} is missing; energy scaling falls back to "
-                "unadjusted phase power where reference data is unavailable."
+                f"{' and '.join(reasons)}, but {', '.join(missing)} "
+                f"{'is' if len(missing) == 1 else 'are'} missing; energy scaling "
+                "falls back to unadjusted phase power where reference data is "
+                "unavailable."
             ),
             leg_index=None,
             route_item_index=None,
             route_item_id=None,
         )
     )
+
+
+def _density_scaling_is_material(context: EstimationContext) -> bool:
+    """Whether the route flies where the omitted ISA correction would bite.
+
+    Measured against sea-level ISA, the density the reference power was most
+    plausibly calibrated at, and evaluated at each leg's endpoints because
+    those bound the mean altitudes _apply_energy_fidelity costs the legs at.
+    """
+
+    sea_level_density_kgm3 = isa_air_density_kgm3(0.0)
+    for leg in context.route_legs:
+        for altitude_amsl_m in (leg.start_alt_amsl_m, leg.end_alt_amsl_m):
+            density_ratio = sea_level_density_kgm3 / isa_air_density_kgm3(
+                altitude_amsl_m
+            )
+            multiplier = max(density_ratio, 1.0 / density_ratio)
+            if multiplier >= _DENSITY_SCALING_MATERIAL_MULTIPLIER:
+                return True
+    return False
 
 
 def _resolve_reserve_threshold_percent(
@@ -657,9 +714,9 @@ def _build_energy_estimate(
         energy_model,
         reserve_threshold_wh=reserve_threshold_wh,
     )
-    reserve_at_landing_wh = energy_model.battery_capacity_wh - total_energy_wh
-    reserve_at_landing_percent = (
-        reserve_at_landing_wh / energy_model.battery_capacity_wh * 100.0
+    reserve_at_landing_wh, reserve_at_landing_percent = _reserve_at_landing(
+        energy_model,
+        total_energy_wh=total_energy_wh,
     )
     rth_timeline, failure = _build_rth_reserve_timeline(
         context=context,
@@ -688,6 +745,44 @@ def _build_energy_estimate(
         legs=legs,
         rth_reserve_timeline=rth_timeline,
     ), None
+
+
+def _reserve_at_landing(
+    energy_model: EnergyModel,
+    *,
+    total_energy_wh: float,
+) -> tuple[float, float]:
+    """Energy still deliverable when the route ends, in Wh and as a percentage.
+
+    Both are measured against the deliverable capacity, the same budget the
+    RTH timeline, the divert legs and the resource path already use, and never
+    against the nameplate capacity. The nameplate figure contradicted the
+    verdict it was printed beside: with a 900 Wh pack on a flat 0.70 usable
+    curve, 405.06 Wh consumed and a 225.00 Wh threshold, the checklist read
+    "reserve 269.94 Wh below threshold (494.94 Wh at landing, 225.00 Wh
+    threshold)" — a landing figure 269.94 Wh *above* the threshold it was
+    declared to be below. The corrected figures are 224.94 Wh at landing,
+    0.06 Wh short.
+
+    The percentage is of the deliverable capacity too, which is what makes it
+    comparable to the autopilot's state-of-charge failsafe thresholds: it
+    reaches zero exactly when the pack is exhausted. Against the nameplate it
+    could not fall below the derated fraction the curve removed, so a pack
+    that could deliver nothing still reported reserve left.
+    """
+
+    deliverable_capacity_wh = _deliverable_capacity_wh(energy_model)
+    reserve_at_landing_wh = deliverable_capacity_wh - total_energy_wh
+    if deliverable_capacity_wh <= 0.0:
+        # A curve is allowed to declare a pack that delivers nothing, and the
+        # nameplate denominator used to absorb that. There is no fraction of
+        # zero to report, so the percentage is zero; the Wh figure and the
+        # reserve gate both still fail closed on their own.
+        return reserve_at_landing_wh, 0.0
+    return (
+        reserve_at_landing_wh,
+        reserve_at_landing_wh / deliverable_capacity_wh * 100.0,
+    )
 
 
 def _deliverable_capacity_wh(energy_model: EnergyModel) -> float:
@@ -1247,18 +1342,18 @@ def _build_feasibility_failure(energy: EnergyEstimate) -> EstimatorFailure | Non
             context=context,
         )
 
-    if energy.reserve_at_landing_wh < energy.reserve_threshold_wh:
-        return _mission_energy_failure(
-            kind=FailureKind.INFEASIBLE,
-            code=FailureCode.RESERVE_BELOW_THRESHOLD,
-            message="Estimated landing reserve is below the required reserve threshold.",
-            context=context,
-        )
-
+    # Tested before the reserve check, and only for a route that would have
+    # landed with margin on the nameplate pack: there the state-of-charge
+    # curve, not the route, is what removed the margin, and naming that is
+    # more actionable than the shortfall the reserve check would report. Now
+    # that reserve_at_landing_wh is itself derated the reserve check would
+    # otherwise absorb this case and the distinction would be lost.
     if (
         energy.usable_energy_wh
         < energy.battery_capacity_wh - energy.reserve_threshold_wh
         and energy.total_energy_wh > energy.usable_energy_wh
+        and energy.total_energy_wh
+        <= energy.battery_capacity_wh - energy.reserve_threshold_wh
     ):
         return _mission_energy_failure(
             kind=FailureKind.INFEASIBLE,
@@ -1267,6 +1362,14 @@ def _build_feasibility_failure(energy: EnergyEstimate) -> EstimatorFailure | Non
                 "Estimated mission energy exceeds usable battery energy after "
                 "state-of-charge derating."
             ),
+            context=context,
+        )
+
+    if energy.reserve_at_landing_wh < energy.reserve_threshold_wh:
+        return _mission_energy_failure(
+            kind=FailureKind.INFEASIBLE,
+            code=FailureCode.RESERVE_BELOW_THRESHOLD,
+            message="Estimated landing reserve is below the required reserve threshold.",
             context=context,
         )
 

@@ -1,8 +1,10 @@
 import math
 from pathlib import Path
+import re
 
 import pytest
 
+from bvlos_sim.adapters.checklist_markdown import render_checklist_markdown
 from bvlos_sim.adapters.envelope import EnvelopeInputs, build_estimator_envelope
 from bvlos_sim.adapters.io import InputDocument
 from bvlos_sim.adapters.markdown import render_envelope_markdown
@@ -539,6 +541,118 @@ def test_usable_capacity_curve_derates_usable_energy_not_reserve_threshold() -> 
     assert result.energy.usable_energy_wh == pytest.approx(495.0)
 
 
+def _derated_pack_mission_and_vehicle(
+    *,
+    battery_capacity_wh: float,
+    usable_fraction: float = 0.70,
+):
+    """A one-leg mission on a pack whose usable-capacity curve derates it."""
+
+    mission = make_mission()
+    mission.constraints.require_rth_reserve = False
+    mission.constraints.min_distance_to_landing_zone_m = None
+    mission.route = [
+        RouteItem(
+            id="far",
+            action=MissionAction.WAYPOINT,
+            lat=mission.planned_home.lat,
+            lon=mission.planned_home.lon + 0.07,
+            altitude_m=120.0,
+        )
+    ]
+    vehicle = make_vehicle()
+    vehicle.energy.battery_capacity_wh = battery_capacity_wh
+    vehicle.energy.usable_capacity_curve = [
+        UsableCapacityPoint(soc=0.0, usable_fraction=0.0),
+        UsableCapacityPoint(soc=1.0, usable_fraction=usable_fraction),
+    ]
+    return mission, vehicle
+
+
+def test_reserve_at_landing_is_budgeted_against_the_deliverable_capacity() -> None:
+    """The reported reserve must use the same budget feasibility is judged on.
+
+    reserve_at_landing_wh subtracted the mission from the *nameplate* capacity
+    while every other contingency margin — the RTH timeline, divert and the
+    resource path — budgets against the derated deliverable capacity, so
+    declaring a usable-capacity curve tightened the gate without moving the
+    number the operator reads.
+    """
+
+    mission, vehicle = _derated_pack_mission_and_vehicle(battery_capacity_wh=900.0)
+
+    result = estimate_mission_distance_time(mission, vehicle)
+
+    assert result.energy is not None
+    energy = result.energy
+    deliverable_capacity_wh = 900.0 * 0.70
+    assert energy.deliverable_capacity_wh == pytest.approx(deliverable_capacity_wh)
+    assert energy.reserve_at_landing_wh == pytest.approx(
+        deliverable_capacity_wh - energy.total_energy_wh
+    )
+    assert energy.reserve_at_landing_percent == pytest.approx(
+        energy.reserve_at_landing_wh / deliverable_capacity_wh * 100.0
+    )
+
+
+def test_infeasible_derated_mission_reports_a_reserve_below_its_threshold() -> None:
+    """The checklist's reserve line must not contradict the verdict beside it.
+
+    A nameplate-based reserve against a derated feasibility gate printed, for
+    405.06 Wh drawn from a 900 Wh pack on a flat 0.70 curve with a 25 %
+    threshold: "FAIL reserve 269.94 Wh below threshold (494.94 Wh at landing,
+    225.00 Wh threshold)" — a landing figure 269.94 Wh *above* the threshold
+    it was declared to be below. The verdict was right and all three numbers
+    were wrong.
+    """
+
+    mission, vehicle = _derated_pack_mission_and_vehicle(battery_capacity_wh=80.0)
+
+    result = try_estimate_mission_distance_time(mission, vehicle)
+
+    assert result.energy is not None
+    energy = result.energy
+    assert energy.is_feasible is False
+    assert energy.total_energy_wh <= energy.battery_capacity_wh
+    assert energy.reserve_at_landing_wh < energy.reserve_threshold_wh
+    # The derating, not the route, is what removed the margin, and the failure
+    # code still says so rather than collapsing into the reserve shortfall.
+    assert result.failure is not None
+    assert result.failure.code == FailureCode.INSUFFICIENT_ENERGY
+
+
+def test_checklist_energy_row_margin_matches_the_figures_it_prints() -> None:
+    """The rendered card is where the contradiction was visible to an operator.
+
+    "reserve X Wh below threshold (Y Wh at landing, Z Wh threshold)" is only
+    coherent when Y is below Z by X. A nameplate-based landing figure against
+    a derated verdict broke all three at once.
+    """
+
+    mission, vehicle = _derated_pack_mission_and_vehicle(battery_capacity_wh=80.0)
+    result = try_estimate_mission_distance_time(mission, vehicle)
+    fake_doc = InputDocument(
+        path=Path("/fake/input.yaml"), format="yaml", sha256="0" * 64
+    )
+    envelope = build_estimator_envelope(
+        result=result,
+        inputs=EnvelopeInputs(mission=fake_doc, vehicle=fake_doc),
+    )
+
+    output = render_checklist_markdown(envelope)
+
+    assert result.energy is not None
+    shortfall_wh = (
+        result.energy.reserve_threshold_wh - result.energy.reserve_at_landing_wh
+    )
+    assert shortfall_wh > 0.0
+    assert (
+        f"reserve {shortfall_wh:.2f} Wh below threshold "
+        f"({result.energy.reserve_at_landing_wh:.2f} Wh at landing, "
+        f"{result.energy.reserve_threshold_wh:.2f} Wh threshold)"
+    ) in output
+
+
 def _long_descending_leg_mission():
     """A leg that covers ground while losing one metre of altitude."""
 
@@ -660,6 +774,87 @@ def test_missing_energy_reference_conditions_warns() -> None:
         warning.code == WarningCode.ENERGY_REFERENCE_CONDITIONS_MISSING
         for warning in result.warnings
     )
+
+
+def _reference_conditions_warnings(result) -> list:
+    return [
+        warning
+        for warning in result.warnings
+        if warning.code == WarningCode.ENERGY_REFERENCE_CONDITIONS_MISSING
+    ]
+
+
+def _high_altitude_mission(*, home_altitude_amsl_m: float = 1500.0):
+    mission = make_mission()
+    mission.constraints.require_rth_reserve = False
+    mission.constraints.min_distance_to_landing_zone_m = None
+    mission.planned_home.altitude_amsl_m = home_altitude_amsl_m
+    mission.route = [
+        RouteItem(
+            id="ridge",
+            action=MissionAction.WAYPOINT,
+            lat=mission.planned_home.lat,
+            lon=mission.planned_home.lon + 0.01,
+            altitude_m=120.0,
+        )
+    ]
+    return mission
+
+
+def test_high_altitude_mission_without_a_reference_density_warns() -> None:
+    """The profiles the omission mis-scales worst used to be the silent ones.
+
+    The check returned early unless the profile declared operating_mass_kg,
+    which no shipped profile does, so no shipped profile could ever warn — and
+    without reference_density_kgm3 the density multiplier is None and altitude
+    has no effect on power at all. Measured on the pipeline demo route flown
+    from a 2500 m AMSL home with the shipped quadplane profile: 45.394 Wh,
+    against 52.935 Wh once reference_density_kgm3: 1.225 is declared.
+    """
+
+    vehicle = make_vehicle()
+    assert vehicle.mass.operating_mass_kg is None
+    assert vehicle.energy.reference_density_kgm3 is None
+
+    result = estimate_mission_distance_time(_high_altitude_mission(), vehicle)
+
+    warnings = _reference_conditions_warnings(result)
+    assert len(warnings) == 1
+    assert "vehicle.energy.reference_density_kgm3" in warnings[0].message
+
+
+def test_sea_level_mission_without_a_reference_density_stays_quiet() -> None:
+    """Below the trigger the unapplied correction is not worth a GO block."""
+
+    result = estimate_mission_distance_time(make_mission(), make_vehicle())
+
+    assert _reference_conditions_warnings(result) == []
+
+
+def test_high_altitude_mission_with_a_reference_density_stays_quiet() -> None:
+    vehicle = make_vehicle()
+    vehicle.energy.reference_density_kgm3 = 1.225
+
+    result = estimate_mission_distance_time(_high_altitude_mission(), vehicle)
+
+    assert _reference_conditions_warnings(result) == []
+
+
+def test_declaring_a_reference_density_changes_high_altitude_energy() -> None:
+    """The warning has to track a correction that actually moves the answer."""
+
+    mission = _high_altitude_mission(home_altitude_amsl_m=2500.0)
+    scaled_vehicle = make_vehicle()
+    scaled_vehicle.energy.reference_density_kgm3 = 1.225
+
+    unscaled = estimate_mission_distance_time(mission, make_vehicle())
+    scaled = estimate_mission_distance_time(mission, scaled_vehicle)
+
+    assert unscaled.energy is not None
+    assert scaled.energy is not None
+    # Above the 10 % trigger the check keys on; measured 13.5 % on this route,
+    # whose short climb is costed at the gentler inverse-square-root factor.
+    assert scaled.energy.total_energy_wh > unscaled.energy.total_energy_wh * 1.10
 
 
 def test_rth_energy_uses_adjusted_cruise_power() -> None:
@@ -875,8 +1070,11 @@ def test_rth_fails_closed_when_headwind_makes_return_segment_impossible() -> Non
 
     assert result.status == EstimateStatus.INFEASIBLE
     assert result.failure is not None
+    # A headwind above TAS is now rejected by solve_wind_triangle itself
+    # rather than surfacing as a negative groundspeed the caller re-checks,
+    # so the segment reports no triangle solution instead.
     assert result.failure.code in {
-        FailureCode.GROUNDSPEED_NON_POSITIVE,
+        FailureCode.WIND_TRIANGLE_NO_SOLUTION,
         FailureCode.GROUNDSPEED_BELOW_MIN,
     }
     assert result.failure.context["segment_index"] > 0
@@ -963,3 +1161,129 @@ def test_cruise_mass_exponent_is_configurable() -> None:
     assert transit_multiplier(0.5) == pytest.approx(1.5**0.5)
     assert transit_multiplier(1.1) == pytest.approx(1.5**1.1)
     assert transit_multiplier(1.1) > transit_multiplier(0.5)
+
+
+# --- reserve threshold boundary -------------------------------------------
+#
+# Mutation testing showed the landing reserve requirement could be halved
+# (`* 0.5`) with all 1834 tests still green: the only infeasible-reserve test
+# used a ~100% overshoot, so nothing constrained the predicate anywhere near the
+# limit it enforces. These tests pin the boundary itself, at both enforcement
+# sites, so a threshold that drifts in the permissive direction fails here.
+
+
+def _reserve_boundary_capacity_wh() -> tuple[float, float]:
+    """Capacity at which landing reserve exactly equals the required threshold.
+
+    reserve = capacity - used and threshold = capacity * pct/100, so the two meet
+    at capacity = used / (1 - pct/100).
+    """
+    vehicle = make_vehicle()
+    vehicle.energy.battery_capacity_wh = 100_000.0
+    result = try_estimate_mission_distance_time(make_mission(), vehicle)
+    assert result.energy is not None
+    used_wh = result.energy.total_energy_wh
+    threshold_percent = result.energy.reserve_threshold_percent
+    return used_wh / (1.0 - threshold_percent / 100.0), threshold_percent
+
+
+def _energy_at_capacity(capacity_wh: float):
+    vehicle = make_vehicle()
+    vehicle.energy.battery_capacity_wh = capacity_wh
+    return try_estimate_mission_distance_time(make_mission(), vehicle)
+
+
+def test_reserve_exactly_at_threshold_is_feasible() -> None:
+    """Meeting the reserve exactly satisfies it; the predicate is `>=`."""
+    capacity_wh, _ = _reserve_boundary_capacity_wh()
+    result = _energy_at_capacity(capacity_wh)
+
+    assert result.energy is not None
+    assert result.energy.is_feasible is True
+    assert result.energy.reserve_at_landing_wh == pytest.approx(
+        result.energy.reserve_threshold_wh
+    )
+
+
+def test_reserve_just_above_threshold_is_feasible() -> None:
+    capacity_wh, _ = _reserve_boundary_capacity_wh()
+    result = _energy_at_capacity(capacity_wh * 1.001)
+
+    assert result.energy is not None
+    assert result.energy.is_feasible is True
+    assert result.energy.reserve_at_landing_wh > result.energy.reserve_threshold_wh
+
+
+def test_reserve_just_below_threshold_is_infeasible() -> None:
+    """One tenth of a percent under the requirement must already fail.
+
+    A reserve requirement quietly scaled down (0.9x, 0.5x) still passes every
+    far-from-boundary test; it cannot pass this one.
+    """
+    capacity_wh, _ = _reserve_boundary_capacity_wh()
+    result = _energy_at_capacity(capacity_wh * 0.999)
+
+    assert result.energy is not None
+    assert result.energy.is_feasible is False
+    assert result.energy.reserve_at_landing_wh < result.energy.reserve_threshold_wh
+
+
+def test_reserve_just_below_threshold_reports_the_reserve_failure() -> None:
+    """The second enforcement site must agree with the feasibility predicate."""
+    capacity_wh, _ = _reserve_boundary_capacity_wh()
+    result = _energy_at_capacity(capacity_wh * 0.999)
+
+    assert result.failure is not None
+    assert result.failure.code is FailureCode.RESERVE_BELOW_THRESHOLD
+
+
+def test_seconds_per_hour_is_defined_once_across_the_estimator() -> None:
+    """One conversion, one constant, or the copies drift apart unnoticed.
+
+    energy.py and divert.py each carried their own SECONDS_PER_HOUR and
+    resource_link.py inlined "/ 3600.0" twice — four copies of the same
+    watt-second to watt-hour conversion. Mutating energy.py's copy broke
+    seventeen tests and mutating divert.py's broke none, which is exactly what
+    an undetected divergence between copies looks like.
+    """
+
+    estimator_root = Path(__file__).resolve().parents[1] / "bvlos_sim" / "estimator"
+    shared_constants = estimator_root / "core" / "constants.py"
+    literal = re.compile(r"(?<![\w.])3_?600(?:\.\d+)?(?![\w.])")
+    sources = {
+        path: path.read_text(encoding="utf-8")
+        for path in sorted(estimator_root.rglob("*.py"))
+        if path != shared_constants
+    }
+    offenders = {
+        str(path.relative_to(estimator_root)): literal.findall(source)
+        for path, source in sources.items()
+        if literal.search(source)
+    }
+
+    assert not offenders, (
+        "seconds-per-hour is spelled out instead of imported from "
+        f"bvlos_sim.estimator.core.constants in: {offenders}"
+    )
+
+
+def test_a_pack_declared_to_deliver_nothing_fails_closed_instead_of_dividing() -> None:
+    """usable_fraction is allowed to be zero, and the report must survive it.
+
+    Budgeting the landing reserve against the deliverable capacity means
+    dividing by it. The nameplate denominator used to absorb a fully derated
+    pack; a bare division would turn a schema-valid profile into an unhandled
+    ZeroDivisionError and an "unexpected internal error" exit.
+    """
+
+    mission, vehicle = _derated_pack_mission_and_vehicle(
+        battery_capacity_wh=900.0,
+        usable_fraction=0.0,
+    )
+
+    result = try_estimate_mission_distance_time(mission, vehicle)
+
+    assert result.energy is not None
+    assert result.energy.is_feasible is False
+    assert result.energy.reserve_at_landing_wh < 0.0
+    assert result.energy.reserve_at_landing_percent == 0.0
