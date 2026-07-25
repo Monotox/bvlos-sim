@@ -90,8 +90,30 @@ INFEASIBLE   reserve −36.2 %   flight 7m 58s   RTH infeasible   warnings 1   [
 ```
 
 Exit code `10` again — but now for a physical reason, named by the failure
-code. `bvlos-sim size-battery` on the same pair would tell you the smallest
-battery that fixes it.
+code. `size-battery` tells you the smallest battery that fixes it — but it
+needs two fields `quadplane_small_battery.yaml` does not carry, so use the
+sibling profile that does:
+
+```bash
+uv run bvlos-sim size-battery \
+  examples/real_world/alpine_infeasible.yaml \
+  examples/real_world/quadplane_small_battery_sizing.yaml
+```
+
+```text
+Mission energy required:   72.7 Wh
+Reserve threshold (25 %):  33.0 Wh (of battery capacity)
+
+Minimum feasible capacity: 132.0 Wh
+Maximum feasible capacity: 900.0 Wh
+```
+
+The sizing profile is identical to `quadplane_small_battery.yaml` plus
+`energy.battery_specific_energy_wh_per_kg` and
+`energy.battery_excluded_operating_mass_kg`. The command needs both to feed a
+candidate pack's mass back into the power model; without them it exits `11`
+with `Battery sizing requires capacity-mass feedback inputs`. See
+[Missions and vehicles](missions.md#vehicle-vehiclev5).
 
 ## 4. See a GO
 
@@ -131,7 +153,11 @@ verdict back to NO-GO:
   `resource_systems` and `characteristic_dimension_m`.
 - **The coefficients are calibrated.** `--calibration` layers a profile fitted
   from a real flight trace onto the vehicle, which clears
-  `ENERGY_MODEL_UNCALIBRATED`.
+  `ENERGY_MODEL_UNCALIBRATED`. Only the fitted *energy* coefficients
+  (`cruise_power_w`, `hover_power_w`, `climb_power_w`, `descent_power_w`, from
+  observed `battery_current_a` × `battery_voltage_v`) clear it — a profile that
+  fits cruise speed and climb rate alone leaves the warning in place, because
+  the warning is about the power numbers.
 - **No warning is waived.** The mission has no `accepted_warning_codes` at all.
   A `GO` that needs a waiver is worth less than one that doesn't.
 

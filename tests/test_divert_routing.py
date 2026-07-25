@@ -1,6 +1,9 @@
 """Tests for computed divert routing (Ticket 036 and Ticket 062)."""
 
+import math
+
 import pytest
+from pyproj import Geod
 
 from bvlos_sim.estimator import DivertRouteEstimate, LandingZone
 from bvlos_sim.estimator.core.enums import EnergyPowerSource, LegPhase, WarningCode
@@ -833,3 +836,127 @@ def test_divert_fails_closed_without_a_landing_surface_altitude() -> None:
     assert result.is_feasible is False
     assert result.infeasible_reason is not None
     assert "descent" in result.infeasible_reason.lower()
+
+
+def _polygon_zone(zone_id: str, *, points: list[tuple[float, float]]) -> LandingZone:
+    return LandingZone.model_validate(
+        {
+            "id": zone_id,
+            "altitude_amsl_m": 12.0,
+            "geometry": {
+                "polygons": [
+                    {
+                        "exterior": [
+                            {"lat": lat, "lon": lon} for lat, lon in [*points, points[0]]
+                        ]
+                    }
+                ]
+            },
+        }
+    )
+
+
+def _true_nearest_boundary_point(
+    lat: float,
+    lon: float,
+    points: list[tuple[float, float]],
+    *,
+    samples: int = 20_000,
+) -> tuple[float, float, float]:
+    """Brute-force geodesic nearest boundary point, the reference for this test.
+
+    Returns (distance_m, bearing_deg, latitude, longitude) minimised over a
+    dense walk of the ring, so the assertions below do not depend on the same
+    minimisation they are checking.
+    """
+
+    geod = Geod(ellps="WGS84")
+    ring = [*points, points[0]]
+    best = None
+    for (start_lat, start_lon), (end_lat, end_lon) in zip(ring, ring[1:]):
+        for index in range(samples + 1):
+            fraction = index / samples
+            sample_lat = start_lat + (end_lat - start_lat) * fraction
+            sample_lon = start_lon + (end_lon - start_lon) * fraction
+            bearing_deg, _, distance_m = geod.inv(lon, lat, sample_lon, sample_lat)
+            if best is None or distance_m < best[0]:
+                best = (distance_m, bearing_deg)
+    assert best is not None
+    return best
+
+
+# A triangle north-east of the aircraft whose closest boundary point in raw
+# lon/lat degrees is not its closest point on the ground: at 60 deg N one
+# degree of longitude spans about half the distance of one degree of latitude.
+_SKEWED_ZONE_POINTS = [
+    (60.03455, 10.26493),
+    (60.22202, 10.07448),
+    (60.13886, 10.43162),
+]
+_SKEWED_ZONE_LAT = 60.0
+_SKEWED_ZONE_LON = 10.0
+
+
+def test_divert_distance_is_minimised_on_the_ground_not_in_degrees() -> None:
+    """shapely minimised in raw lon/lat, so it measured to the wrong point.
+
+    The geodesic call that followed was exact, which is what made the error
+    invisible: it faithfully reported the distance to a boundary point that was
+    not the nearest one. From (60.0, 10.0) against this zone the reported
+    distance was 18623.84 m against a 14910.39 m true geodesic minimum,
+    +24.9 %, and it drives divert time, energy and reserve_after_divert_wh.
+    """
+
+    zone = _polygon_zone("skewed", points=_SKEWED_ZONE_POINTS)
+    expected_m, _ = _true_nearest_boundary_point(
+        _SKEWED_ZONE_LAT, _SKEWED_ZONE_LON, _SKEWED_ZONE_POINTS
+    )
+
+    result = compute_divert_estimate(
+        action_lat=_SKEWED_ZONE_LAT,
+        action_lon=_SKEWED_ZONE_LON,
+        action_at_timeline_index=0,
+        target_zone_id="skewed",
+        landing_zones=[zone],
+        energy=_divert_energy(),
+        mission=make_mission(),
+        vehicle=make_vehicle(),
+    )
+
+    assert result.distance_m == pytest.approx(expected_m, rel=1e-3)
+
+
+def test_divert_track_bearing_is_taken_to_the_ground_nearest_point() -> None:
+    """The same wrong point also set the track the wind triangle corrects for.
+
+    Here the two bearings differ by 36.7 deg, so a wind blowing straight down
+    the true track was billed as part crosswind: 12.83 m/s of groundspeed
+    instead of the 12.00 m/s a pure headwind leaves, understating the divert
+    time against its own reported distance.
+    """
+
+    zone = _polygon_zone("skewed", points=_SKEWED_ZONE_POINTS)
+    _, track_deg = _true_nearest_boundary_point(
+        _SKEWED_ZONE_LAT, _SKEWED_ZONE_LON, _SKEWED_ZONE_POINTS
+    )
+    track_rad = math.radians(track_deg)
+    headwind_mps = 6.0
+    cruise_speed_mps = make_vehicle().performance.cruise_speed_mps
+
+    result = compute_divert_estimate(
+        action_lat=_SKEWED_ZONE_LAT,
+        action_lon=_SKEWED_ZONE_LON,
+        action_at_timeline_index=0,
+        target_zone_id="skewed",
+        landing_zones=[zone],
+        energy=_divert_energy(),
+        mission=make_mission(),
+        vehicle=make_vehicle(),
+        wind_east_mps=-headwind_mps * math.sin(track_rad),
+        wind_north_mps=-headwind_mps * math.cos(track_rad),
+        wind_corrected=True,
+    )
+
+    assert result.time_s == pytest.approx(
+        result.distance_m / (cruise_speed_mps - headwind_mps), rel=1e-3
+    )

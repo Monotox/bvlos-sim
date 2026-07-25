@@ -22,7 +22,12 @@ from bvlos_sim.estimator.core.obstacle import Obstacle
 from bvlos_sim.estimator.environment.obstacle import ListObstacleProvider
 from bvlos_sim.estimator.environment.terrain import GridTerrainProvider
 from bvlos_sim.estimator.execution.spatial_sampling import route_leg_samples
-from bvlos_sim.schemas.mission import MissionAction, MissionPlan, RouteItem
+from bvlos_sim.schemas.mission import (
+    AltitudeReference,
+    MissionAction,
+    MissionPlan,
+    RouteItem,
+)
 from tests.helpers import (
     make_mission,
     make_mission_payload,
@@ -839,3 +844,202 @@ def test_rtl_exemption_covers_only_the_touchdown_segment() -> None:
     assert all(
         violation.sample_alt_amsl_m > 0.0 for violation in rtl_violations
     )
+
+
+# --- clearance boundaries -------------------------------------------------
+#
+# Mutation testing showed both clearance minima could be scaled to 0.9x with
+# the whole suite still green. Every clearance test flew far from the limit it
+# enforces - a 180 m ridge under a 30 m terrain minimum, a 105 m mast under a
+# 15 m obstacle minimum - so nothing constrained either predicate anywhere near
+# its boundary. The tests below fly level legs whose clearance sits exactly on
+# the required minimum and 0.1% either side of it, so a minimum that drifts in
+# the permissive direction fails here.
+
+_MAST_HEIGHT_M = 100.0
+_OBSTACLE_CLEARANCE_M = 20.0
+_TERRAIN_CLEARANCE_M = 30.0
+
+
+def _mast() -> Obstacle:
+    """A mast on the cruise track, so only the vertical clearance decides."""
+    return Obstacle.model_validate(
+        {
+            "id": "mast",
+            "geometry": {"type": "point", "points": [{"lat": 52.0, "lon": 4.01}]},
+            "height_m": _MAST_HEIGHT_M,
+            "radius_m": 5.0,
+        }
+    )
+
+
+def _level_mission_over_the_mast(
+    cruise_amsl_m: float, *, station_keep: bool
+) -> MissionPlan:
+    """Climb clear of the mast, then hold that altitude across it.
+
+    The leg carrying the mast is level, so every sample on it sits at exactly
+    ``cruise_amsl_m`` and the clearance is not blurred by a climb profile.
+    """
+    mission = make_mission()
+    mission.constraints.require_rth_reserve = False
+    mission.constraints.min_obstacle_clearance_m = _OBSTACLE_CLEARANCE_M
+    crossing = (
+        RouteItem(
+            id="hold",
+            action=MissionAction.LOITER_TIME,
+            lat=52.0,
+            lon=4.01,
+            altitude_reference=AltitudeReference.AMSL,
+            altitude_m=cruise_amsl_m,
+            loiter_time_s=60.0,
+        )
+        if station_keep
+        else RouteItem(
+            id="east",
+            action=MissionAction.WAYPOINT,
+            lat=52.0,
+            lon=4.02,
+            altitude_reference=AltitudeReference.AMSL,
+            altitude_m=cruise_amsl_m,
+        )
+    )
+    mission.route = [
+        RouteItem(
+            id="climb",
+            action=MissionAction.WAYPOINT,
+            lat=52.0,
+            lon=4.005,
+            altitude_reference=AltitudeReference.AMSL,
+            altitude_m=cruise_amsl_m,
+        ),
+        crossing,
+    ]
+    return mission
+
+
+_OBSTACLE_BOUNDARY = [
+    (_MAST_HEIGHT_M + _OBSTACLE_CLEARANCE_M * 0.999, False),
+    (_MAST_HEIGHT_M + _OBSTACLE_CLEARANCE_M, True),
+    (_MAST_HEIGHT_M + _OBSTACLE_CLEARANCE_M * 1.001, True),
+]
+
+
+@pytest.mark.parametrize(("cruise_amsl_m", "expected_feasible"), _OBSTACLE_BOUNDARY)
+def test_obstacle_vertical_clearance_boundary(
+    cruise_amsl_m: float, expected_feasible: bool
+) -> None:
+    """Clearing the mast by exactly the minimum is enough, and 0.1% less is not."""
+    result = try_estimate_mission_distance_time(
+        _level_mission_over_the_mast(cruise_amsl_m, station_keep=False),
+        make_vehicle(),
+        obstacle_provider=ListObstacleProvider([_mast()]),
+    )
+
+    assert result.obstacle is not None
+    assert result.obstacle.is_feasible is expected_feasible
+    # A cleared obstacle must report nothing at all, not a violation the
+    # feasibility flag happens to forgive.
+    assert (result.obstacle.violations == []) is expected_feasible
+    if not expected_feasible:
+        violation = result.obstacle.violations[0]
+        assert violation.code == FailureCode.OBSTACLE_CLEARANCE_VIOLATED
+        assert violation.required_clearance_m == pytest.approx(_OBSTACLE_CLEARANCE_M)
+        assert violation.vertical_clearance_m < _OBSTACLE_CLEARANCE_M
+
+
+@pytest.mark.parametrize(("cruise_amsl_m", "expected_feasible"), _OBSTACLE_BOUNDARY)
+def test_station_keeping_obstacle_clearance_boundary(
+    cruise_amsl_m: float, expected_feasible: bool
+) -> None:
+    """A dwell above an obstacle is one sample, checked by a separate branch.
+
+    The dwell leg has no horizontal extent, so it takes the single-sample path
+    where the horizontal test alone raises the conflict and the vertical
+    clearance is decided afterwards. No test reached that skip: a station-keep
+    held safely above a mast had never been shown to produce zero violations.
+    """
+    result = try_estimate_mission_distance_time(
+        _level_mission_over_the_mast(cruise_amsl_m, station_keep=True),
+        make_vehicle(),
+        obstacle_provider=ListObstacleProvider([_mast()]),
+    )
+
+    assert result.obstacle is not None
+    assert result.obstacle.is_feasible is expected_feasible
+    assert (result.obstacle.violations == []) is expected_feasible
+    if not expected_feasible:
+        dwell_legs = {
+            leg.leg_index
+            for leg in result.legs
+            if leg.phase is LegPhase.LOITER_DWELL
+        }
+        assert dwell_legs.intersection(
+            violation.leg_index for violation in result.obstacle.violations
+        )
+
+
+def _wide_flat_terrain(elevation_m: float) -> GridTerrainProvider:
+    """A flat surface covering the whole boundary route, so clearance is exact."""
+    return GridTerrainProvider(
+        origin_lat=51.99,
+        origin_lon=3.99,
+        step_lat_deg=0.0005,
+        step_lon_deg=0.0005,
+        elevations_m=[[elevation_m] * 80 for _ in range(80)],
+    )
+
+
+def _level_mission_over_flat_terrain(cruise_amsl_m: float) -> MissionPlan:
+    """Take off vertically, then cruise level at ``cruise_amsl_m``.
+
+    Home sits on the surface, so the vertical take-off is the exempt ground
+    leg and the level transit is the only leg the terrain minimum applies to.
+    """
+    payload = make_mission_payload()
+    payload["planned_home"]["altitude_amsl_m"] = 0.0
+    payload["constraints"] = {
+        "min_landing_reserve_percent": 25.0,
+        "require_rth_reserve": False,
+        "min_terrain_clearance_m": _TERRAIN_CLEARANCE_M,
+    }
+    payload["route"] = [
+        {"id": "takeoff", "action": "vtol_takeoff", "altitude_m": cruise_amsl_m},
+        {
+            "id": "east",
+            "action": "waypoint",
+            "lat": 52.0,
+            "lon": 4.005,
+            "altitude_reference": "amsl",
+            "altitude_m": cruise_amsl_m,
+        },
+    ]
+    return MissionPlan.model_validate(payload)
+
+
+@pytest.mark.parametrize(
+    ("cruise_amsl_m", "expected_feasible"),
+    [
+        (_TERRAIN_CLEARANCE_M * 0.999, False),
+        (_TERRAIN_CLEARANCE_M, True),
+        (_TERRAIN_CLEARANCE_M * 1.001, True),
+    ],
+)
+def test_terrain_clearance_boundary(
+    cruise_amsl_m: float, expected_feasible: bool
+) -> None:
+    """Flying at exactly the minimum over flat ground clears it; 0.1% less does not."""
+    result = try_estimate_mission_distance_time(
+        _level_mission_over_flat_terrain(cruise_amsl_m),
+        make_vehicle(),
+        terrain_provider=_wide_flat_terrain(0.0),
+    )
+
+    assert result.obstacle is not None
+    assert result.obstacle.is_feasible is expected_feasible
+    assert (result.obstacle.violations == []) is expected_feasible
+    if not expected_feasible:
+        violation = result.obstacle.violations[0]
+        assert violation.code == FailureCode.TERRAIN_CLEARANCE_VIOLATED
+        assert violation.required_clearance_m == pytest.approx(_TERRAIN_CLEARANCE_M)
+        assert violation.vertical_clearance_m == pytest.approx(cruise_amsl_m)

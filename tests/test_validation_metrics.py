@@ -425,7 +425,7 @@ def test_validate_refuses_a_calibration_fitted_from_the_same_trace() -> None:
 
     profile = CalibrationProfile.model_validate(
         {
-            "schema_version": "calibration-profile.v1",
+            "schema_version": "calibration-profile.v2",
             "calibration_id": "cal-1",
             "base_vehicle_id": "quadplane_v1",
             "provenance": {

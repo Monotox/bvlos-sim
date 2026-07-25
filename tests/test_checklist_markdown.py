@@ -19,6 +19,7 @@ from bvlos_sim.estimator.core.enums import (
     EnergyPowerSource,
     EstimateStatus,
     FailureCode,
+    FailureKind,
     LegPhase,
     ScenarioStatus,
     WarningCode,
@@ -26,6 +27,7 @@ from bvlos_sim.estimator.core.enums import (
 from bvlos_sim.estimator.core.results import (
     EnergyEstimate,
     EnergyLegEstimate,
+    EstimatorFailure,
     EstimatorWarning,
     GeofenceEstimate,
     GroundRiskEstimate,
@@ -739,3 +741,193 @@ def test_estimate_checklist_format_shows_no_go_for_infeasible_mission() -> None:
     assert result.exit_code == int(CliExitCode.INFEASIBLE)
     assert "Status: NO-GO" in result.output
     assert "FAIL" in result.output
+
+
+# ---------------------------------------------------------------------------
+# Estimator failures (audit: the checklist hid the real failure and could crash)
+# ---------------------------------------------------------------------------
+
+
+def _failure(
+    code: FailureCode,
+    *,
+    kind: FailureKind = FailureKind.INVALID_INPUT,
+    message: str = "coverage missing",
+    route_item_id: str | None = None,
+    leg_index: int | None = None,
+) -> EstimatorFailure:
+    return EstimatorFailure(
+        kind=kind,
+        code=code,
+        message=message,
+        route_item_id=route_item_id,
+        leg_index=leg_index,
+    )
+
+
+def test_checklist_obstacle_infeasible_without_violations_does_not_crash() -> None:
+    """An evaluator can fail closed without producing a violation record.
+
+    Indexing violations[0] raised IndexError, which the CLI's catch-all turned
+    into "Unexpected internal error" and exit 13, losing the real cause.
+    """
+    result = _complete_estimate().model_copy(
+        update={
+            "obstacle": ObstacleEstimate(
+                is_feasible=False,
+                checked_obstacle_count=0,
+                checked_leg_count=1,
+                violations=[],
+            ),
+            "status": EstimateStatus.INFEASIBLE,
+            # A static-feasibility code keeps the per-check rows on the card.
+            "failure": _failure(
+                FailureCode.TERRAIN_CLEARANCE_VIOLATED,
+                kind=FailureKind.INFEASIBLE,
+                message="terrain clearance violated",
+            ),
+        }
+    )
+
+    output = render_checklist_markdown(_envelope(result))
+
+    assert "Obstacle clearance" in output
+    assert "no violation recorded" in output
+    assert "TERRAIN_CLEARANCE_VIOLATED" in output
+    assert "Status: NO-GO" in output
+
+
+def test_checklist_weather_infeasible_without_violations_does_not_crash() -> None:
+    result = _complete_estimate().model_copy(
+        update={
+            "weather": WeatherEstimate(
+                is_feasible=False,
+                checked_leg_count=1,
+                violations=[],
+            ),
+            "status": EstimateStatus.INFEASIBLE,
+            "failure": _failure(
+                FailureCode.WIND_LIMIT_EXCEEDED,
+                kind=FailureKind.INFEASIBLE,
+                message="wind limit exceeded",
+            ),
+        }
+    )
+
+    output = render_checklist_markdown(_envelope(result))
+
+    assert "Weather limits" in output
+    assert "no violation recorded" in output
+    assert "WIND_LIMIT_EXCEEDED" in output
+
+
+def _hard_failure_result() -> MissionEstimate:
+    """A complete-looking estimate stopped by a failure mid-mission."""
+    return _complete_estimate().model_copy(
+        update={
+            "status": EstimateStatus.ERROR,
+            "failure": _failure(
+                FailureCode.POPULATION_COVERAGE_MISSING,
+                message="Population coverage is missing for the assessed footprint.",
+                route_item_id="takeoff",
+                leg_index=0,
+            ),
+        }
+    )
+
+
+def test_checklist_names_the_estimate_failure_instead_of_only_internal_ids() -> None:
+    """`Blocked by: ... estimate_status, estimate` named nothing on the card."""
+    output = render_checklist_markdown(_envelope(_hard_failure_result()))
+
+    assert "POPULATION_COVERAGE_MISSING" in output
+    assert "Population coverage is missing for the assessed footprint." in output
+    assert "route item 'takeoff'" in output
+    assert "leg 0" in output
+    assert "Status: NO-GO" in output
+
+
+def test_checklist_withholds_per_check_rows_after_a_hard_failure() -> None:
+    """Rows covering only the legs reached before the stop must not read PASS."""
+    result = _hard_failure_result()
+    assert result.energy is not None and result.energy.is_feasible
+
+    output = render_checklist_markdown(_envelope(result))
+
+    assert "PASS" not in output
+    assert "Energy feasibility" not in output
+    assert "Geofence clearance" not in output
+    assert "Per-check rows are withheld" in output
+    # The verdict and its reason still have to be rendered.
+    assert "Status: NO-GO" in output
+    assert "Blocked by:" in output
+
+
+def test_checklist_keeps_per_check_rows_for_a_complete_infeasible_estimate() -> None:
+    """An infeasibility verdict is reached after the whole route is evaluated."""
+    result = _complete_estimate(
+        energy=_energy(reserve_wh=50.0, threshold_wh=200.0)
+    ).model_copy(
+        update={
+            "status": EstimateStatus.INFEASIBLE,
+            "failure": _failure(
+                FailureCode.RESERVE_BELOW_THRESHOLD,
+                kind=FailureKind.INFEASIBLE,
+                message="Estimated landing reserve is below the required threshold.",
+            ),
+        }
+    )
+
+    output = render_checklist_markdown(_envelope(result))
+
+    assert "RESERVE_BELOW_THRESHOLD" in output
+    assert "Energy feasibility" in output
+    assert "Geofence clearance" in output
+    assert "Per-check rows are withheld" not in output
+
+
+def test_checklist_without_a_failure_is_unchanged() -> None:
+    output = render_checklist_markdown(_envelope(_complete_estimate()))
+
+    assert "Status: GO" in output
+    assert "✗ Estimate" not in output
+    assert "Per-check rows are withheld" not in output
+
+
+def test_estimate_checklist_reports_missing_terrain_coverage_like_other_formats(
+    tmp_path: Path,
+) -> None:
+    """A terrain constraint with no terrain grid: exit 11 here as everywhere else.
+
+    The checklist used to crash on the empty violation list, report "Unexpected
+    internal error" and exit 13, while --format json/markdown/summary named
+    TERRAIN_COVERAGE_MISSING and exited 11 on the same inputs.
+    """
+    import yaml
+
+    from tests.helpers import make_mission_payload, make_vehicle_payload
+
+    mission_payload = make_mission_payload()
+    mission_payload["constraints"] = {
+        "min_landing_reserve_percent": 25.0,
+        "min_terrain_clearance_m": 30.0,
+    }
+    mission_path = tmp_path / "mission.yaml"
+    vehicle_path = tmp_path / "vehicle.yaml"
+    mission_path.write_text(yaml.safe_dump(mission_payload), encoding="utf-8")
+    vehicle_path.write_text(yaml.safe_dump(make_vehicle_payload()), encoding="utf-8")
+
+    checklist = _runner.invoke(
+        app,
+        ["estimate", str(mission_path), str(vehicle_path), "--format", "checklist"],
+    )
+    summary = _runner.invoke(
+        app,
+        ["estimate", str(mission_path), str(vehicle_path), "--format", "summary"],
+    )
+
+    assert checklist.exit_code == int(CliExitCode.INVALID_INPUT)
+    assert checklist.exit_code == summary.exit_code
+    assert "TERRAIN_COVERAGE_MISSING" in checklist.stdout
+    assert "Unexpected internal error" not in checklist.stdout
+    assert "Status: NO-GO" in checklist.stdout

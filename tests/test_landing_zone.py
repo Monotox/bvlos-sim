@@ -195,7 +195,10 @@ def test_landing_zone_divert_fails_when_headwind_blocks_path() -> None:
 
     assert result.status == EstimateStatus.INFEASIBLE
     assert result.failure is not None
-    assert result.failure.code == FailureCode.GROUNDSPEED_NON_POSITIVE
+    # solve_wind_triangle now rejects a headwind above TAS outright, so the
+    # divert leg reports no triangle solution rather than a negative
+    # groundspeed the caller has to catch.
+    assert result.failure.code == FailureCode.WIND_TRIANGLE_NO_SOLUTION
 
 
 def _reachability_divert_energy_wh(wind_east: float, wind_north: float) -> float:
@@ -523,3 +526,98 @@ def test_landing_zone_distance_check_is_widened_by_the_sampling_half_gap() -> No
     assert marginal.landing_zone is not None
     assert marginal.landing_zone.is_feasible is False
     assert marginal.status == EstimateStatus.INFEASIBLE
+
+
+# --- divert reserve boundary ----------------------------------------------
+#
+# Mutation testing showed the divert-reserve requirement could be scaled to
+# 0.9x with the whole suite still green: the only below-reserve test used a
+# 50 Wh pack against a 10 km divert, so nothing constrained the predicate near
+# the threshold it enforces. These tests solve for the pack that puts the
+# tightest route state exactly on the threshold and then move the pack across
+# it by 0.1%, so a requirement that drifts in the permissive direction fails
+# here.
+
+
+def _divert_reserve_boundary_capacity_wh() -> float:
+    """Capacity at which the tightest state's post-divert reserve meets the bar.
+
+    For a state that has burned ``used`` and needs ``divert`` to reach its zone,
+    the reserve left after diverting is ``capacity - used - divert`` and the
+    threshold is ``capacity * percent/100``, so the two meet at
+    ``capacity = (used + divert) / (1 - percent/100)``. The binding state is the
+    one demanding the largest capacity.
+    """
+    reference_capacity_wh = 100_000.0
+    result = _divert_run(reference_capacity_wh)
+    assert result.landing_zone is not None
+    threshold_percent = result.landing_zone.reserve_threshold_percent
+    return max(
+        (
+            reference_capacity_wh
+            - state.energy_remaining_before_divert_wh
+            + state.divert_energy_wh
+        )
+        / (1.0 - threshold_percent / 100.0)
+        for state in result.landing_zone.states
+        if state.divert_energy_wh is not None
+    )
+
+
+def _divert_run(capacity_wh: float):
+    mission = make_mission()
+    mission.route = [mission.route[1]]
+    mission.constraints.require_rth_reserve = False
+    vehicle = make_vehicle()
+    vehicle.energy.battery_capacity_wh = capacity_wh
+    return try_estimate_mission_distance_time(
+        mission,
+        vehicle,
+        landing_zones=[_point_zone("wp1_lz", lat=52.001, lon=4.002)],
+    )
+
+
+def test_divert_reserve_exactly_at_the_threshold_is_feasible() -> None:
+    """Landing on the threshold satisfies it; the predicate is `>=`."""
+    result = _divert_run(_divert_reserve_boundary_capacity_wh())
+
+    assert result.landing_zone is not None
+    assert result.landing_zone.is_feasible is True
+    assert result.status == EstimateStatus.SUCCESS
+    binding = min(
+        (
+            state
+            for state in result.landing_zone.states
+            if state.reserve_after_divert_wh is not None
+        ),
+        key=lambda state: state.reserve_after_divert_wh,
+    )
+    assert binding.reserve_after_divert_wh == pytest.approx(
+        result.landing_zone.reserve_threshold_wh
+    )
+
+
+def test_divert_reserve_just_above_the_threshold_is_feasible() -> None:
+    result = _divert_run(_divert_reserve_boundary_capacity_wh() * 1.001)
+
+    assert result.landing_zone is not None
+    assert result.landing_zone.is_feasible is True
+
+
+def test_divert_reserve_just_below_the_threshold_is_infeasible() -> None:
+    """A tenth of a percent short of the divert reserve must already fail.
+
+    A threshold quietly scaled down (0.9x) still passes every far-from-boundary
+    test; it cannot pass this one. The energy check stays feasible throughout,
+    so the verdict here is the divert reserve and nothing else.
+    """
+    result = _divert_run(_divert_reserve_boundary_capacity_wh() * 0.999)
+
+    assert result.energy is not None and result.energy.is_feasible is True
+    assert result.landing_zone is not None
+    assert result.landing_zone.is_feasible is False
+    assert result.status == EstimateStatus.INFEASIBLE
+    assert result.failure is not None
+    assert result.failure.code == FailureCode.LANDING_ZONE_REACHABLE_BUT_BELOW_RESERVE
+    short = next(state for state in result.landing_zone.states if not state.reserve_ok)
+    assert short.reserve_after_divert_wh < result.landing_zone.reserve_threshold_wh

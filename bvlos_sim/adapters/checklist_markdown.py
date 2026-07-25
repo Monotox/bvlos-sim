@@ -8,8 +8,10 @@ from bvlos_sim.adapters.operational_readiness import (
     OperationalReadiness,
     evaluate_operational_readiness,
 )
+from bvlos_sim.estimator.core.enums import FailureKind
 from bvlos_sim.estimator.core.results import (
     EnergyEstimate,
+    EstimatorFailure,
     GeofenceEstimate,
     GroundRiskEstimate,
     LandingZoneEstimate,
@@ -33,6 +35,21 @@ def _fmt(value: float) -> str:
 def _row(icon: str, category: str, outcome: str, detail: str) -> str:
     padded = category.ljust(_CAT_WIDTH)
     return f"{icon} {padded} {outcome:<4}   {detail}"
+
+
+def _no_violation_detail(failure: EstimatorFailure | None) -> str:
+    """Detail for a check that is infeasible but recorded no violation.
+
+    An evaluator can fail closed without producing a violation record — a
+    missing terrain grid marks obstacle clearance infeasible and reports the
+    reason as the estimate's failure instead. Indexing the empty violation list
+    used to raise IndexError, which the CLI's catch-all turned into "Unexpected
+    internal error" and exit 13, hiding a cause every other output format names
+    correctly with exit 11.
+    """
+    if failure is None:
+        return "infeasible; no violation recorded"
+    return f"infeasible; no violation recorded (estimate failure: {failure.code.value})"
 
 
 def _energy_row(energy: EnergyEstimate | None) -> str:
@@ -123,7 +140,9 @@ def _link_row(link: LinkEstimate | None) -> str:
     )
 
 
-def _weather_row(weather: WeatherEstimate | None) -> str:
+def _weather_row(
+    weather: WeatherEstimate | None, failure: EstimatorFailure | None = None
+) -> str:
     if weather is None:
         return _row(_NA, "Weather limits", "N/A", "not evaluated")
     worst = weather.worst_wind_speed_mps
@@ -137,6 +156,8 @@ def _weather_row(weather: WeatherEstimate | None) -> str:
     )
     if weather.is_feasible:
         return _row(_PASS, "Weather limits", "PASS", worst_text)
+    if not weather.violations:
+        return _row(_FAIL, "Weather limits", "FAIL", _no_violation_detail(failure))
     violation = weather.violations[0]
     detail = (
         f"{violation.code.value}: {_fmt(violation.observed_mps)} m/s "
@@ -145,7 +166,9 @@ def _weather_row(weather: WeatherEstimate | None) -> str:
     return _row(_FAIL, "Weather limits", "FAIL", detail)
 
 
-def _obstacle_row(obstacle: ObstacleEstimate | None) -> str:
+def _obstacle_row(
+    obstacle: ObstacleEstimate | None, failure: EstimatorFailure | None = None
+) -> str:
     if obstacle is None:
         return _row(_NA, "Obstacle clearance", "N/A", "not evaluated")
     if obstacle.is_feasible:
@@ -154,6 +177,8 @@ def _obstacle_row(obstacle: ObstacleEstimate | None) -> str:
             f"and {obstacle.checked_obstacle_count} obstacle(s)"
         )
         return _row(_PASS, "Obstacle clearance", "PASS", detail)
+    if not obstacle.violations:
+        return _row(_FAIL, "Obstacle clearance", "FAIL", _no_violation_detail(failure))
     violation = obstacle.violations[0]
     target = (
         f"obstacle {violation.obstacle_id!r}"
@@ -241,11 +266,55 @@ def checklist_is_go(result: MissionEstimate) -> bool:
     return evaluate_operational_readiness(result).is_go
 
 
+def _failure_row(failure: EstimatorFailure) -> str:
+    """Row naming the estimate's own failure code, message and location.
+
+    ``evaluate_operational_readiness`` blocks the GO on the internal check ids
+    ``estimate`` and ``estimate_status`` when this failure is set. Without this
+    row the ``Blocked by:`` line names two ids that appear nowhere else on the
+    card, and the code that actually stopped the estimate is never printed.
+    """
+    where_parts: list[str] = []
+    if failure.route_item_id is not None:
+        where_parts.append(f"route item {failure.route_item_id!r}")
+    if failure.leg_index is not None:
+        where_parts.append(f"leg {failure.leg_index}")
+    where = f" (at {', '.join(where_parts)})" if where_parts else ""
+    return _row(
+        _FAIL, "Estimate", "FAIL", f"{failure.code.value}: {failure.message}{where}"
+    )
+
+
+def _evidence_rows_still_hold(
+    result: MissionEstimate, is_valid_for_full_mission: bool | None
+) -> bool:
+    """Whether the per-check rows describe the whole mission that was asked for.
+
+    A static-feasibility failure (reserve below threshold, wind over limit) is
+    reached *after* the whole route is evaluated, so every row stays true and the
+    failing row is the point of the card. Any other failure aborted the run part
+    way, leaving rows that describe only the legs reached before the stop.
+
+    The estimator envelope has already made this call in ``result_validity``;
+    scenario envelopes carry no such field, so ``None`` falls back to the failure
+    kind, which distinguishes an infeasibility verdict from an aborted run.
+    """
+    if is_valid_for_full_mission is not None:
+        return is_valid_for_full_mission
+    return (
+        not result.totals_are_partial
+        and result.failure is not None
+        and result.failure.kind is FailureKind.INFEASIBLE
+    )
+
+
 def _render_checklist(
     result: MissionEstimate | None,
     mission_id: str,
     diagnostics: Sequence[EnvelopeDiagnostic] = (),
     readiness: OperationalReadiness | None = None,
+    *,
+    is_valid_for_full_mission: bool | None = None,
 ) -> str:
     lines: list[str] = [f"## Pre-Flight Checklist: {mission_id}", ""]
     if result is None:
@@ -259,17 +328,52 @@ def _render_checklist(
         lines.extend(["", "Status: NO-GO", ""])
         return "\n".join(lines)
 
+    failure = result.failure
+    if failure is not None:
+        lines.append(_failure_row(failure))
+    if failure is not None and not _evidence_rows_still_hold(
+        result, is_valid_for_full_mission
+    ):
+        # Withheld rather than marked: this card is signed off by an operator,
+        # and a green tick beside "Energy feasibility" reads as clearance for the
+        # mission that was planned, not for the fraction of it the estimator
+        # reached before stopping. A marker next to nine rows is one glance away
+        # from being missed; an absent row cannot be misread. The partial figures
+        # are still reported verbatim by --format markdown and --format json.
+        lines.append(
+            "  Per-check rows are withheld: the estimate stopped at this failure"
+        )
+        lines.append(
+            "  and is not valid for the full mission. Use --format markdown or"
+        )
+        lines.append("  --format json for the partial evidence it did produce.")
+        return _finish_checklist(lines, result, readiness)
+
     lines.append(_energy_row(result.energy))
     lines.append(_geofence_row(result.geofence))
     lines.append(_landing_zone_row(result.landing_zone))
     lines.append(_resource_row(result.resource))
     lines.append(_link_row(result.link))
-    lines.append(_obstacle_row(result.obstacle))
-    lines.append(_weather_row(result.weather))
+    lines.append(_obstacle_row(result.obstacle, failure))
+    lines.append(_weather_row(result.weather, failure))
     rth_row = _rth_reserve_row(result)
     if rth_row is not None:
         lines.append(rth_row)
     lines.append(_ground_risk_row(result.ground_risk))
+    return _finish_checklist(lines, result, readiness)
+
+
+def _finish_checklist(
+    lines: list[str],
+    result: MissionEstimate,
+    readiness: OperationalReadiness | None,
+) -> str:
+    """Append the mission-wide footer: departure, warnings, verdict, reason.
+
+    Shared by both bodies above, because departure time and warnings describe the
+    mission as planned rather than a check the estimator completed, and the
+    verdict has to be rendered even when the per-check rows are withheld.
+    """
     departure_row = _departure_time_row(result)
     if departure_row is not None:
         lines.append(departure_row)
@@ -323,7 +427,12 @@ def render_checklist_markdown(
     mission_id: str = "mission",
 ) -> str:
     """Render a pre-flight go/no-go checklist for an estimate envelope."""
-    return _render_checklist(envelope.result, mission_id, envelope.diagnostics)
+    return _render_checklist(
+        envelope.result,
+        mission_id,
+        envelope.diagnostics,
+        is_valid_for_full_mission=envelope.result_validity.is_valid_for_full_mission,
+    )
 
 
 def render_checklist_markdown_from_scenario(envelope: ScenarioResultEnvelope) -> str:

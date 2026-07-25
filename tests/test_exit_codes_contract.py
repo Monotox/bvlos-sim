@@ -148,3 +148,38 @@ def test_calibrate_internal_error_exit_code(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setattr(calibrate_cmd, "fit_calibration_profile", _boom)
     result = runner.invoke(app, ["calibrate", str(_VEHICLE), str(_TRACE)])
     assert result.exit_code == INTERNAL_ERROR
+
+
+# --- broken pipe ----------------------------------------------------------
+
+
+def test_broken_pipe_preserves_the_verdict_exit_code() -> None:
+    """A reader closing the pipe must not turn a NO-GO into a passing gate.
+
+    `bvlos-sim estimate ... | head -1` is a realistic CI shape. Swallowing the
+    BrokenPipeError as exit 0 inverted the contract, and only for outputs large
+    enough to fill the 64 KB pipe buffer, so it passed on small missions and
+    silently reported success on large ones.
+    """
+    import subprocess
+    import sys
+
+    argv = [
+        sys.executable,
+        "-m",
+        "bvlos_sim",
+        "estimate",
+        str(EXAMPLES / "real_world" / "alpine_mission.yaml"),
+        str(EXAMPLES / "real_world" / "quadplane_v1.yaml"),
+        "--format",
+        "json",
+    ]
+    producer = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    assert producer.stdout is not None
+    reader = subprocess.Popen(
+        ["head", "-1"], stdin=producer.stdout, stdout=subprocess.DEVNULL
+    )
+    producer.stdout.close()
+    reader.wait()
+
+    assert producer.wait() == int(CliExitCode.INFEASIBLE)

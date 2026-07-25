@@ -216,6 +216,23 @@ def _validated_population_evidence(
     )
 
 
+def validate_ground_risk_footprint(
+    mission: MissionPlan,
+    estimate: MissionEstimate,
+    *,
+    terrain_provider: TerrainProvider | None,
+) -> GroundRiskFootprint:
+    """Public seam over the SORA footprint invariants.
+
+    The estimate path gates a `GO` on the same declared footprint the `sora`
+    command assesses, so both must judge it by one set of rules. Raises
+    ``ValueError`` describing the first invariant the footprint fails.
+    """
+    return _validated_ground_risk_footprint(
+        mission, estimate, terrain_provider=terrain_provider
+    )
+
+
 def _validated_ground_risk_footprint(
     mission: MissionPlan,
     estimate: MissionEstimate,

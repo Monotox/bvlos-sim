@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from enum import StrEnum
 
+from bvlos_sim.estimator.core.constants import SECONDS_PER_HOUR
 from bvlos_sim.estimator.core.enums import FailureCode, FailureKind
 from bvlos_sim.estimator.core.results import (
     EnergyEstimate,
@@ -204,7 +205,7 @@ def _hybrid_energy_used_by_leg(
     used_by_leg: dict[int, float] = {}
     for leg in energy.legs:
         total_energy_wh += (
-            max(0.0, leg.power_w - external_power_w) * leg.time_s / 3600.0
+            max(0.0, leg.power_w - external_power_w) * leg.time_s / SECONDS_PER_HOUR
         )
         used_by_leg[leg.leg_index] = total_energy_wh
     return used_by_leg
@@ -448,7 +449,7 @@ def _hybrid_residual_energy_wh(
 ) -> float:
     external_power_w = system.continuous_power_w or 0.0
     return sum(
-        max(0.0, leg.power_w - external_power_w) * leg.time_s / 3600.0
+        max(0.0, leg.power_w - external_power_w) * leg.time_s / SECONDS_PER_HOUR
         for leg in energy.legs
     )
 

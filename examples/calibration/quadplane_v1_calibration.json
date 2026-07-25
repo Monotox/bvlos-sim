@@ -2,14 +2,30 @@
   "base_vehicle_id": "quadplane_v1",
   "calibration_id": "quadplane_v1-calibration",
   "notes": [
-    "descent_rate_mps not fit: no descending records (vertical rate <= -0.5 m/s) in descent/landing segments."
+    "descent_rate_mps not fit: no descending records (vertical rate <= -0.5 m/s) in descent/landing segments.",
+    "hover_power_w not fit: no loiter-dwell records holding position (groundspeed < 1.5 m/s) carry both battery current and voltage.",
+    "descent_power_w not fit: no descent/landing-phase records carry both battery current and voltage."
   ],
   "parameters": [
     {
       "applicable_conditions": [
         "AMSL band 12.0 to 132.0 m"
       ],
-      "calibration_dataset_version": "ds-1-91cce360ca1bcbd35b7d13921d7b137b4d4cf4a3abb93232a3aee4e0301f11d8",
+      "calibration_dataset_version": "ds-1-133fb0b533b5ba7dcb4b35de037a786827b101d6eb3bb9c2796fb3d631257041",
+      "confidence_high": 957.6,
+      "confidence_low": 644.28,
+      "derivation": "mean electrical power (battery current x voltage) over takeoff/climb-phase records",
+      "fitted_value": 849.91666667,
+      "parameter": "climb_power_w",
+      "sample_count": 6,
+      "spread": 144.80130359,
+      "unit": "W"
+    },
+    {
+      "applicable_conditions": [
+        "AMSL band 12.0 to 132.0 m"
+      ],
+      "calibration_dataset_version": "ds-1-133fb0b533b5ba7dcb4b35de037a786827b101d6eb3bb9c2796fb3d631257041",
       "confidence_high": 2.87096774,
       "confidence_low": 2.82978723,
       "derivation": "mean positive vertical rate over takeoff/climb-phase records",
@@ -21,9 +37,23 @@
     },
     {
       "applicable_conditions": [
+        "AMSL band 132.0 to 132.0 m"
+      ],
+      "calibration_dataset_version": "ds-1-133fb0b533b5ba7dcb4b35de037a786827b101d6eb3bb9c2796fb3d631257041",
+      "confidence_high": 642.72,
+      "confidence_low": 641.42,
+      "derivation": "mean electrical power (battery current x voltage) over transit-phase records",
+      "fitted_value": 642.07,
+      "parameter": "cruise_power_w",
+      "sample_count": 2,
+      "spread": 0.65,
+      "unit": "W"
+    },
+    {
+      "applicable_conditions": [
         "observed wind speed up to 1.34 m/s"
       ],
-      "calibration_dataset_version": "ds-1-91cce360ca1bcbd35b7d13921d7b137b4d4cf4a3abb93232a3aee4e0301f11d8",
+      "calibration_dataset_version": "ds-1-133fb0b533b5ba7dcb4b35de037a786827b101d6eb3bb9c2796fb3d631257041",
       "confidence_high": 17.45083153,
       "confidence_low": 17.45083153,
       "derivation": "mean wind-corrected true airspeed derived from ground-velocity and wind vectors over transit-phase trace records",
@@ -37,7 +67,7 @@
       "applicable_conditions": [
         "held position (groundspeed < 1.5 m/s) during loiter dwell"
       ],
-      "calibration_dataset_version": "ds-1-91cce360ca1bcbd35b7d13921d7b137b4d4cf4a3abb93232a3aee4e0301f11d8",
+      "calibration_dataset_version": "ds-1-133fb0b533b5ba7dcb4b35de037a786827b101d6eb3bb9c2796fb3d631257041",
       "confidence_high": 1.34164079,
       "confidence_low": 1.34164079,
       "derivation": "maximum observed wind speed while holding position in loiter dwell",
@@ -49,12 +79,12 @@
     }
   ],
   "provenance": {
-    "calibration_dataset_version": "ds-1-91cce360ca1bcbd35b7d13921d7b137b4d4cf4a3abb93232a3aee4e0301f11d8",
+    "calibration_dataset_version": "ds-1-133fb0b533b5ba7dcb4b35de037a786827b101d6eb3bb9c2796fb3d631257041",
     "source_trace_ids": [
       "pipeline-demo-001-obs"
     ],
-    "tool_version": "0.32.0",
+    "tool_version": "0.33.0",
     "validation_report_ids": []
   },
-  "schema_version": "calibration-profile.v1"
+  "schema_version": "calibration-profile.v2"
 }

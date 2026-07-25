@@ -28,7 +28,11 @@ from bvlos_sim.adapters.assets.population_grid import load_population_grid
 from bvlos_sim.adapters.assets.terrain_grid import load_terrain_grid
 from bvlos_sim.adapters.assets.wind_grid import load_wind_grid
 from bvlos_sim.adapters.cli_contract import CliExitCode, PreflightFormat
-from bvlos_sim.adapters.io import InputLoadError, InputLoadStage
+from bvlos_sim.adapters.io import (
+    InputLoadError,
+    InputLoadStage,
+    validation_error_lines,
+)
 from bvlos_sim.adapters.preflight_envelope import render_preflight_report
 from bvlos_sim.schemas.mission import MissionPlan
 from bvlos_sim.schemas.preflight_validation import (
@@ -73,9 +77,42 @@ _MISSION_ASSET_LOADERS: list[tuple[str, str, Callable[[Path], Any]]] = [
 ]
 
 
+# Cap on schema errors printed per file. A mission with a broken block can
+# produce dozens of pydantic errors; the text branch is a CLI, and the JSON
+# branch carries the full list for anyone who needs it.
+_MAX_REPORTED_ERRORS = 5
+
+# Detail key holding every schema error as "path: message". Added on top of the
+# first_error_* keys the loaders already record, which describe one error only.
+_VALIDATION_ERRORS_KEY = "validation_errors"
+
+
 def _detail_or_none(detail: dict[str, Any]) -> dict[str, Any] | None:
     cleaned = {key: value for key, value in detail.items() if value is not None}
     return cleaned or None
+
+
+def _schema_error_lines(exc: Exception) -> list[str]:
+    """Every schema error behind ``exc`` as ``path: message`` lines.
+
+    A loader wraps pydantic's :class:`ValidationError` in its own error type and
+    raises ``from`` it, so the full error list survives on ``__cause__`` even
+    though the wrapper's own details only summarise the first one.
+    """
+    if isinstance(exc, ValidationError):
+        return validation_error_lines(exc)
+    cause = exc.__cause__
+    if isinstance(cause, ValidationError):
+        return validation_error_lines(cause)
+    return []
+
+
+def _with_errors(detail: dict[str, Any], exc: Exception) -> dict[str, Any]:
+    """Add the full schema error list to ``detail`` when ``exc`` carries one."""
+    lines = _schema_error_lines(exc)
+    if lines:
+        detail[_VALIDATION_ERRORS_KEY] = lines
+    return detail
 
 
 def _translate(exc: Exception) -> tuple[str, PreflightError]:
@@ -87,18 +124,22 @@ def _translate(exc: Exception) -> tuple[str, PreflightError]:
         detail = dict(exc.failure.context) if exc.failure.context else {}
         detail.setdefault("failure_code", str(exc.failure.code.value))
         return stage, PreflightError(
-            code=code, message=str(exc), detail=_detail_or_none(detail)
+            code=code,
+            message=str(exc),
+            detail=_detail_or_none(_with_errors(detail, exc)),
         )
     if isinstance(exc, InputLoadError):
         stage, code = _INPUT_STAGE_MAP.get(exc.stage, ("schema", "INPUT_LOAD_FAILED"))
         return stage, PreflightError(
-            code=code, message=str(exc), detail=_detail_or_none(dict(exc.details))
+            code=code,
+            message=str(exc),
+            detail=_detail_or_none(_with_errors(dict(exc.details), exc)),
         )
     if isinstance(exc, ValidationError):
         return "schema", PreflightError(
             code="SCHEMA_VALIDATION_FAILED",
             message=str(exc),
-            detail={"validation_error_count": len(exc.errors())},
+            detail=_with_errors({"validation_error_count": len(exc.errors())}, exc),
         )
     if isinstance(exc, json.JSONDecodeError):
         return "asset-load", PreflightError(code="PARSE_FAILED", message=str(exc))
@@ -156,6 +197,36 @@ def build_report(command: str, files: list[FileCheck]) -> PreflightValidationRep
     )
 
 
+def error_detail_lines(error: PreflightError | None) -> list[str]:
+    """Indented follow-up lines naming exactly what is wrong, when known.
+
+    Without these, every schema mistake in a mission renders the same opaque
+    ``FAILED (Mission file failed schema validation.)``: a bad enum, a quoted
+    number, an unknown field and an empty route are indistinguishable, even
+    though the structured detail behind them already says which field and why.
+    """
+    if error is None or not error.detail:
+        return []
+    detail = error.detail
+    reported = detail.get(_VALIDATION_ERRORS_KEY)
+    if isinstance(reported, list) and reported:
+        lines = [f"  {item}" for item in reported[:_MAX_REPORTED_ERRORS]]
+        remaining = len(reported) - len(lines)
+        if remaining > 0:
+            lines.append(
+                f"  ... and {remaining} more (--validate-format json lists every error)"
+            )
+        return lines
+    # Loaders that summarise rather than enumerate still know one field.
+    path = detail.get("first_error_path")
+    reason = detail.get("first_error_message") or detail.get("first_error_type")
+    if isinstance(path, str) and isinstance(reason, str):
+        return [f"  {path}: {reason}"]
+    if isinstance(reason, str):
+        return [f"  {reason}"]
+    return []
+
+
 def emit_preflight(
     *,
     command: str,
@@ -167,7 +238,8 @@ def emit_preflight(
 
     In JSON mode a ``preflight-validation.v1`` envelope is written to stdout. In
     text mode the legacy ``role: name: OK`` lines are printed unchanged when every
-    file is valid; on failure each failed file is reported to stderr.
+    file is valid; on failure each failed file is reported to stderr, followed by
+    the indented per-field detail behind that failure.
     """
     ok = all(check.ok for check in files)
     if as_json:
@@ -181,6 +253,8 @@ def emit_preflight(
                 continue
             message = check.error.message if check.error else "validation failed"
             typer.echo(f"{check.role}: {check.path}: FAILED ({message})", err=True)
+            for line in error_detail_lines(check.error):
+                typer.echo(line, err=True)
     code = CliExitCode.SUCCESS if ok else CliExitCode.INVALID_INPUT
     raise typer.Exit(code=int(code))
 
@@ -214,6 +288,7 @@ __all__ = [
     "build_report",
     "check_file",
     "emit_preflight",
+    "error_detail_lines",
     "format_note_suffix",
     "is_json_format",
     "mission_asset_checks",

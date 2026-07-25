@@ -10,6 +10,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from bvlos_sim.adapters.assets.geofence_geojson import GeofenceLoadError, load_geofences
+from bvlos_sim.estimator.core.enums import GeofenceKind
 from bvlos_sim.scripts import (
     _overpass,
     fetch_all,
@@ -475,6 +477,142 @@ def test_overpass_queries_use_shared_retry_helper(
 
     assert query() == []
     assert captured["url"] == module._OVERPASS_URL
+
+
+_CTR_RING = (
+    {"lat": 50.90, "lon": 4.48},
+    {"lat": 50.90, "lon": 4.52},
+    {"lat": 50.94, "lon": 4.52},
+    {"lat": 50.94, "lon": 4.48},
+)
+
+
+def _overpass_airspace_way(icao_class: str) -> dict[str, object]:
+    """Build the Overpass element shape the airspace query returns."""
+    return {
+        "type": "way",
+        "tags": {"icao:class": icao_class, "name": f"Test {icao_class} zone"},
+        "geometry": [dict(node) for node in _CTR_RING],
+    }
+
+
+def _load_written_geofences(
+    features: list[dict[str, object]], tmp_path: Path
+) -> list[object]:
+    """Write features the way the fetcher does and load them for real.
+
+    The fetcher's output is only useful if the estimator's own loader accepts
+    it, so these tests go through `load_geofences` rather than asserting on the
+    emitted string.
+    """
+    output = tmp_path / "geofences.geojson"
+    output.write_text(
+        json.dumps({"type": "FeatureCollection", "features": features}),
+        encoding="utf-8",
+    )
+    zones, _document = load_geofences(output)
+    return zones
+
+
+def test_overpass_geofence_feature_loads_as_a_keep_out_zone(tmp_path: Path) -> None:
+    """A class C control zone must survive the round trip to the estimator.
+
+    The fetcher used to label every class C and D zone `caution`, a kind
+    `GeofenceKind` has never had, so the file it wrote for the airspace its own
+    query selects could not be loaded at all.
+    """
+    feature = fetch_geofences._way_to_feature(_overpass_airspace_way("C"))
+    assert feature is not None
+
+    zones = _load_written_geofences([feature], tmp_path)
+
+    assert len(zones) == 1
+    assert zones[0].kind is GeofenceKind.FORBIDDEN
+
+
+@pytest.mark.parametrize("icao_class", ["C", "D", "R", "P"])
+def test_every_queried_airspace_class_maps_to_a_loadable_kind(
+    icao_class: str, tmp_path: Path
+) -> None:
+    """The Overpass query selects C, D, R and P; all four must load."""
+    feature = fetch_geofences._way_to_feature(_overpass_airspace_way(icao_class))
+    assert feature is not None
+    assert feature["properties"]["kind"] == GeofenceKind.FORBIDDEN.value
+
+    assert len(_load_written_geofences([feature], tmp_path)) == 1
+
+
+def test_geofence_feature_preserves_the_source_airspace_class() -> None:
+    """Mapping C and D onto `forbidden` must not erase what the zone was.
+
+    A prohibited area and a class D control zone are both keep-outs for an
+    uncoordinated BVLOS flight, but an operator reviewing the file still needs
+    to see which one it is.
+    """
+    feature = fetch_geofences._way_to_feature(_overpass_airspace_way("D"))
+
+    assert feature is not None
+    assert feature["properties"]["airspace_class"] == "D"
+
+
+def test_overpass_geofence_skips_airspace_that_is_not_a_keep_out() -> None:
+    """Uncontrolled airspace must never be written as a forbidden zone."""
+    assert fetch_geofences._way_to_feature(_overpass_airspace_way("G")) is None
+
+
+def test_openaip_geofence_feature_loads_as_a_keep_out_zone(tmp_path: Path) -> None:
+    feature = fetch_geofences._openaip_feature(
+        {
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [
+                    [[node["lon"], node["lat"]] for node in _CTR_RING]
+                    + [[_CTR_RING[0]["lon"], _CTR_RING[0]["lat"]]]
+                ],
+            },
+            "properties": {"icaoClass": "C", "name": "Test CTR"},
+        }
+    )
+    assert feature is not None
+    assert feature["properties"]["airspace_class"] == "C"
+
+    zones = _load_written_geofences([feature], tmp_path)
+
+    assert len(zones) == 1
+    assert zones[0].kind is GeofenceKind.FORBIDDEN
+
+
+def test_openaip_geofence_skips_airspace_that_is_not_a_keep_out() -> None:
+    """The OpenAIP query is not class-filtered, so the mapping must filter."""
+    assert (
+        fetch_geofences._openaip_feature(
+            {
+                "geometry": {"type": "Polygon", "coordinates": []},
+                "properties": {"icaoClass": "G", "name": "Open country"},
+            }
+        )
+        is None
+    )
+
+
+def test_no_fetched_geofence_kind_is_rejected_by_the_loader(tmp_path: Path) -> None:
+    """Every kind the fetcher can emit must be a real `GeofenceKind` member."""
+    elements = [
+        _overpass_airspace_way(icao_class)
+        for icao_class in ("C", "D", "R", "P", "E", "G", "")
+    ]
+    features = [
+        feature
+        for element in elements
+        if (feature := fetch_geofences._way_to_feature(element)) is not None
+    ]
+
+    try:
+        zones = _load_written_geofences(features, tmp_path)
+    except GeofenceLoadError as exc:  # pragma: no cover - regression guard
+        pytest.fail(f"fetcher wrote a geofence the loader rejects: {exc}")
+
+    assert len(zones) == 4
 
 
 def test_geofences_refuses_to_write_empty_airspace_file(

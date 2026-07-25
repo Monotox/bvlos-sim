@@ -1,5 +1,11 @@
 """Estimator core constants."""
 
+# Every Wh figure in the estimator is a watt-second integration divided by this
+# number. It lived in four independent copies — two module-level constants and
+# two inlined literals — so a correction to one silently disagreed with the
+# other three.
+SECONDS_PER_HOUR = 3600.0
+
 DEFAULT_MAX_CRAB_ANGLE_DEG = 35.0
 DEFAULT_MIN_GROUNDSPEED_MPS = 3.0
 EPS_DISTANCE_M = 1e-6

@@ -43,14 +43,36 @@ uv run bvlos-sim estimate \
 Output:
 
 ```text
-INFEASIBLE   reserve −179.7 %   flight 7m 55s   RTH infeasible   [INSUFFICIENT_ENERGY]
+INFEASIBLE   reserve −36.2 %   flight 7m 58s   RTH infeasible   warnings 1   [RESERVE_BELOW_THRESHOLD]
 ```
 
-The mission consumes 101.94677145 Wh, leaving -16.94677145 Wh at landing with
-the 85 Wh battery. The required 25 % reserve threshold is 21.25 Wh, and the
-hard RTH reserve check also fails. Running `size-battery` with
-`quadplane_small_battery_sizing.yaml` reports a minimum 183.2 Wh for the
-current route and RTH model; reducing route demand is the alternative.
+The mission consumes 71.44 Wh of the 85 Wh battery, leaving 13.56 Wh at
+landing. That is positive but under the 21.25 Wh the 25 % reserve requires,
+which is what `RESERVE_BELOW_THRESHOLD` names. `reserve −36.2 %` is the
+shortfall *against that threshold*, not the state of charge. The hard RTH
+reserve check fails from `wp_valley` onward (margin −17.28 Wh there, −7.69 Wh
+at `rtl`).
+
+## What battery would fix it
+
+`size-battery` needs `energy.battery_specific_energy_wh_per_kg` and
+`energy.battery_excluded_operating_mass_kg` to feed a candidate pack's mass back
+into the power model. `quadplane_small_battery.yaml` carries neither and the
+command exits `11`; the sibling `quadplane_small_battery_sizing.yaml` is the
+same profile with both fields added.
+
+```bash
+uv run bvlos-sim size-battery \
+  examples/real_world/alpine_infeasible.yaml \
+  examples/real_world/quadplane_small_battery_sizing.yaml \
+  --format summary
+```
+
+```text
+SIZED   minimum 132.0 Wh   maximum 900.0 Wh   current 85.0 Wh   recommendation 145.2 Wh
+```
+
+Reducing route demand is the alternative.
 
 ## Re-fetch the assets yourself
 

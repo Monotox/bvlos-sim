@@ -2,6 +2,12 @@
 
 Primary source: OpenAIP (requires free API key, --source openaip --api-key KEY).
 Fallback: Overpass API (keyless, way-based airspace only).
+
+The estimator's geofence kinds are `forbidden` (keep out) and `required` (stay
+in) — there is no advisory kind. This fetcher therefore writes keep-out zones
+only: airspace an uncoordinated BVLOS flight must not enter without a clearance
+it does not have. Airspace that is not a keep-out is skipped rather than written
+under a kind that would misstate it.
 """
 
 import argparse
@@ -30,9 +36,15 @@ _MISSING_REQUESTS = (
 
 _OPENAIP_URL = "https://api.openaip.net/api/airspaces"
 _OVERPASS_URL = "https://overpass-api.de/api/interpreter"
-_OPENAIP_FORBIDDEN_CLASSES = {"RESTRICTED", "PROHIBITED", "DANGER"}
-_OVERPASS_FORBIDDEN_CLASSES = {"R", "P"}
-_OVERPASS_CAUTION_CLASSES = {"C", "D"}
+# Airspace classes an uncoordinated BVLOS flight must stay out of. Class C and
+# D control zones need an ATC clearance the flight has not obtained, so they are
+# keep-outs in exactly the same operational sense as restricted, prohibited and
+# danger areas. OpenAIP records the class under `icaoClass` and the area type
+# (RESTRICTED/PROHIBITED/DANGER) under `type`; Overpass tags both as
+# `icao:class`, where R and P are restricted and prohibited areas.
+_OPENAIP_KEEP_OUT_CLASSES = {"RESTRICTED", "PROHIBITED", "DANGER", "C", "D"}
+_OVERPASS_KEEP_OUT_CLASSES = {"C", "D", "R", "P"}
+_KEEP_OUT_KIND = "forbidden"
 _SUPPORTED_GEOMETRY_TYPES = {"Polygon", "MultiPolygon"}
 _TIME_WINDOW_SOURCE_KEYS = {
     "active_from": ("active_from", "activeFrom", "valid_from", "validFrom"),
@@ -106,9 +118,17 @@ def _openaip_feature(feature: dict[str, object]) -> dict[str, object] | None:
         return None
 
     properties = _object_dict(feature.get("properties"))
+    kind = _openaip_kind(properties)
+    if kind is None:
+        return None
+
     name_value = properties.get("name")
     name = "Unknown" if name_value is None else str(name_value)
-    output_properties = {"kind": _openaip_kind(properties), "name": name}
+    output_properties = {
+        "kind": kind,
+        "name": name,
+        "airspace_class": _openaip_airspace_class(properties),
+    }
     output_properties.update(_time_window_properties(properties))
     return {
         "type": "Feature",
@@ -148,6 +168,11 @@ def _way_to_feature(element: dict[str, object]) -> dict[str, object] | None:
     if element.get("type") != "way":
         return None
 
+    tags = _object_dict(element.get("tags"))
+    kind = _overpass_kind(tags)
+    if kind is None:
+        return None
+
     geometry = _object_list(element.get("geometry"))
     coordinates = [_node_coordinate(node) for node in geometry]
     non_null: list[list[float]] = [c for c in coordinates if c is not None]
@@ -158,8 +183,11 @@ def _way_to_feature(element: dict[str, object]) -> dict[str, object] | None:
     if ring[0] != ring[-1]:
         ring.append(ring[0])
 
-    tags = _object_dict(element.get("tags"))
-    properties = {"kind": _overpass_kind(tags), "name": _overpass_name(tags)}
+    properties = {
+        "kind": kind,
+        "name": _overpass_name(tags),
+        "airspace_class": _overpass_airspace_class(tags),
+    }
     properties.update(_time_window_properties(tags))
     return {
         "type": "Feature",
@@ -180,26 +208,52 @@ def _node_coordinate(node: object) -> list[float] | None:
     return [float(lon), float(lat)]
 
 
-def _openaip_kind(properties: dict[str, object]) -> str:
-    """Map OpenAIP properties to geofence kind string."""
+def _openaip_airspace_class(properties: dict[str, object]) -> str:
+    """Return the OpenAIP airspace class exactly as the source recorded it.
+
+    OpenAIP carries the ICAO class in `icaoClass` and falls back to the area
+    `type` for airspace that has no class of its own (restricted, prohibited
+    and danger areas). The raw value is copied into the output feature so an
+    operator reading the geofence file can still tell a class D control zone
+    from a prohibited area after both were mapped to the same kind.
+    """
     raw_class = properties.get("icaoClass")
     if raw_class is None:
         raw_class = properties.get("type")
-    class_name = "" if raw_class is None else str(raw_class).upper()
-    if class_name in _OPENAIP_FORBIDDEN_CLASSES:
-        return "forbidden"
-    return "caution"
+    return "" if raw_class is None else str(raw_class)
 
 
-def _overpass_kind(tags: dict[str, object]) -> str:
-    """Map Overpass icao:class tag to geofence kind string."""
+def _overpass_airspace_class(tags: dict[str, object]) -> str:
+    """Return the Overpass icao:class tag exactly as the source recorded it."""
     raw_class = tags.get("icao:class")
-    class_name = "" if raw_class is None else str(raw_class).upper()
-    if class_name in _OVERPASS_FORBIDDEN_CLASSES:
-        return "forbidden"
-    if class_name in _OVERPASS_CAUTION_CLASSES:
-        return "caution"
-    return "caution"
+    return "" if raw_class is None else str(raw_class)
+
+
+def _openaip_kind(properties: dict[str, object]) -> str | None:
+    """Map an OpenAIP airspace record to a geofence kind, or None to skip it.
+
+    The OpenAIP query is not class-filtered, so it returns everything in the
+    bounding box down to uncontrolled class G. Only keep-out airspace becomes a
+    `forbidden` zone; the rest is skipped, because writing it as `forbidden`
+    would ground missions in ordinary airspace and there is no other kind that
+    means "fly here with care".
+    """
+    if _openaip_airspace_class(properties).upper() in _OPENAIP_KEEP_OUT_CLASSES:
+        return _KEEP_OUT_KIND
+    return None
+
+
+def _overpass_kind(tags: dict[str, object]) -> str | None:
+    """Map an Overpass icao:class tag to a geofence kind, or None to skip it.
+
+    The Overpass query already restricts the result to classes C, D, R and P,
+    so every element that reaches this function is normally a keep-out. The
+    membership test is still applied so a hand-built or future query cannot
+    smuggle uncontrolled airspace into the file as a keep-out zone.
+    """
+    if _overpass_airspace_class(tags).upper() in _OVERPASS_KEEP_OUT_CLASSES:
+        return _KEEP_OUT_KIND
+    return None
 
 
 def _overpass_name(tags: dict[str, object]) -> str:
@@ -227,7 +281,7 @@ def _empty_features_error(source: str) -> str:
         )
     else:
         message += "Pass "
-    return message + "--allow-empty if the area genuinely has no airspace."
+    return message + "--allow-empty if the area genuinely has no keep-out airspace."
 
 
 

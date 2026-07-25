@@ -50,16 +50,96 @@ def test_verify_passes_on_untampered_bundle(tmp_path: Path) -> None:
     assert "verify: PASS" in result.output
 
 
+def _strip_checksums(bundle_path: Path, *, roles: set[str] | None = None) -> None:
+    """Remove recorded sha256 digests from a bundle, as a tamperer would.
+
+    With `roles` omitted every digest goes, which is the case that used to slip
+    through verification entirely; naming roles leaves the rest of the chain of
+    custody intact so the knowingly-partial bundle can be exercised too.
+    """
+    payload = json.loads(bundle_path.read_text(encoding="utf-8"))
+    for reference in payload["inputs"]:
+        if roles is None or reference["role"] in roles:
+            reference.pop("sha256", None)
+    bundle_path.write_text(json.dumps(payload), encoding="utf-8")
+
+
 def test_verify_skips_references_without_recorded_checksum(tmp_path: Path) -> None:
     bundle_path = _write_evidence_bundle(tmp_path)
 
     result = runner.invoke(app, ["verify", str(bundle_path)])
 
-    # The embedded scenario-report reference carries no sha256; it must be
-    # reported but must not fail the verdict.
+    # The embedded scenario-report reference carries no sha256; it names no
+    # file on disk, so it must be reported but must not fail the verdict.
     assert result.exit_code == int(VerifyExitCode.PASSED)
     assert "SKIPPED" in result.output
     assert "no recorded sha256" in result.output
+
+
+def test_verify_fails_when_every_checksum_is_stripped(tmp_path: Path) -> None:
+    """A bundle that verified nothing at all must not report success.
+
+    Stripping every digest is what a tamperer or a broken producer leaves
+    behind, and it once turned the whole chain-of-custody check into a
+    six-line PASS with exit 0.
+    """
+    bundle_path = _write_evidence_bundle(tmp_path)
+    _strip_checksums(bundle_path)
+
+    result = runner.invoke(app, ["verify", str(bundle_path)])
+
+    assert result.exit_code == int(VerifyExitCode.FAILED)
+    assert "verify: FAIL (0 ok," in result.output
+    assert "no recorded checksum could be verified" in result.output
+    assert "--allow-unchecksummed" in result.output
+
+
+def test_verify_stripped_bundle_fails_even_with_allow_unchecksummed(
+    tmp_path: Path,
+) -> None:
+    bundle_path = _write_evidence_bundle(tmp_path)
+    _strip_checksums(bundle_path)
+
+    result = runner.invoke(app, ["verify", str(bundle_path), "--allow-unchecksummed"])
+
+    # The flag waives missing digests, never the requirement that something
+    # was actually verified.
+    assert result.exit_code == int(VerifyExitCode.FAILED)
+    assert "no recorded checksum could be verified" in result.output
+
+
+def test_verify_fails_when_one_local_artifact_has_no_checksum(tmp_path: Path) -> None:
+    bundle_path = _write_evidence_bundle(tmp_path)
+    _strip_checksums(bundle_path, roles={"vehicle"})
+
+    result = runner.invoke(app, ["verify", str(bundle_path)])
+
+    assert result.exit_code == int(VerifyExitCode.FAILED)
+    assert "1 artifact file carries no recorded sha256" in result.output
+
+
+def test_verify_allow_unchecksummed_passes_a_knowingly_partial_bundle(
+    tmp_path: Path,
+) -> None:
+    bundle_path = _write_evidence_bundle(tmp_path)
+    _strip_checksums(bundle_path, roles={"vehicle"})
+
+    result = runner.invoke(app, ["verify", str(bundle_path), "--allow-unchecksummed"])
+
+    assert result.exit_code == int(VerifyExitCode.PASSED)
+    assert "verify: PASS" in result.output
+
+
+def test_verify_verdict_names_every_failure_reason(tmp_path: Path) -> None:
+    bundle_path = _write_evidence_bundle(tmp_path)
+    _strip_checksums(bundle_path, roles={"vehicle"})
+    (tmp_path / "mission.yaml").unlink()
+
+    result = runner.invoke(app, ["verify", str(bundle_path)])
+
+    assert result.exit_code == int(VerifyExitCode.FAILED)
+    assert "referenced artifact files could not be read" in result.output
+    assert "1 artifact file carries no recorded sha256" in result.output
 
 
 def test_verify_detects_tampered_artifact_byte(tmp_path: Path) -> None:

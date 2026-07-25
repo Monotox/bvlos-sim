@@ -42,13 +42,72 @@ and this project adheres to semantic versioning once public releases begin.
   stamps `log_calibrated` when it applies a fitted profile. Previously a `GO`
   computed from invented power coefficients was indistinguishable from one
   backed by flight data.
-- `constraints.accepted_warning_codes` rejects `MAX_WIND_EXCEEDED` and
-  `RESERVE_BELOW_FAILSAFE_ABORT_THRESHOLD`. Both report an exceedance of a limit
-  the vehicle profile declares, so a mission file could previously waive the
-  aircraft's own envelope and still print `GO`. The checklist row is now
-  `Warnings`, not `Advisory warnings`, because not all of them are advisory.
+- `constraints.accepted_warning_codes` rejects four codes: `MAX_WIND_EXCEEDED`,
+  `RESERVE_BELOW_FAILSAFE_ABORT_THRESHOLD`, `GROUND_RISK_FOOTPRINT_INVALID` and
+  `VEHICLE_WIND_ENVELOPE_UNDECLARED`. Each reports an exceedance of a limit the
+  vehicle profile declares, or a mission declaration that fails its own
+  invariants, so a mission file could previously waive the aircraft's own
+  envelope and still print `GO`. The checklist row is now `Warnings`, not
+  `Advisory warnings`, because not all of them are advisory.
 
 ### Fixed
+
+- **Four paths reached `GO` without the evidence the `GO` claimed.** Each was a
+  one-line edit to a file the operator authors, and each is now closed:
+  - `--calibration` stamped `log_calibrated` — clearing
+    `ENERGY_MODEL_UNCALIBRATED` — from any non-empty profile, but the schema
+    could not express an energy coefficient at all, so a hand-typed profile
+    carrying one kinematic value identical to the base vehicle flipped NO-GO to
+    `GO` with no power coefficient behind it. The fitter now derives
+    `hover_power_w`, `cruise_power_w`, `climb_power_w` and `descent_power_w`
+    from observed `battery_current_a` x `battery_voltage_v`
+    (`calibration-profile.v2`; v1 artifacts still load), and only a profile
+    carrying energy coefficients clears the warning.
+  - `sora.ground_risk_footprint` is gating evidence, but the gate tested only
+    that its total buffer was positive. Shrinking the declared footprint to
+    millimetres hid a dense population cluster beside the route and dropped the
+    reported iGRC. The estimate path now enforces the same invariants the `sora`
+    command already applied, via the new non-waivable
+    `GROUND_RISK_FOOTPRINT_INVALID`.
+  - Deleting the optional `performance.max_wind_mps` from the vehicle file
+    voided the non-waivable `MAX_WIND_EXCEEDED` gate entirely. An undeclared
+    wind envelope now raises the non-waivable
+    `VEHICLE_WIND_ENVELOPE_UNDECLARED` whenever wind was actually evaluated.
+  - The geofence and obstacle anti-vacuity guards tested feature *count*, so a
+    single feature on the far side of the planet read as proven-clear. They now
+    test relevance against a route envelope bounded by the aircraft's own
+    contingency reach, reporting `GEOFENCE_COVERAGE_MISSING` /
+    `OBSTACLE_COVERAGE_MISSING`.
+- A `BrokenPipeError` on stdout exited `0`, so `estimate ... | head -1` reported
+  success for a NO-GO — and only for outputs large enough to fill the pipe
+  buffer, so it passed on small missions and inverted silently on large ones.
+  The computed verdict is now preserved.
+- `verify` counted `SKIPPED` artifacts as passing, so an evidence bundle with
+  every checksum stripped returned `PASS` and exit `0`. A bundle where nothing
+  could be verified now fails; `--allow-unchecksummed` covers the legitimate
+  partial case.
+- `bvlos_sim/scripts/fetch_geofences.py` emitted `kind: "caution"`, which
+  `GeofenceKind` rejects, so `geofence` evidence was unreachable with the
+  shipped tooling for the ICAO class C/D airspace its own query selects. It now
+  emits keep-out zones and preserves the source class in `airspace_class`.
+- `reserve_at_landing_wh` was computed from nameplate capacity while feasibility
+  was judged against derated deliverable capacity, so a checklist could report a
+  reserve *above* the threshold on the same line as a `FAIL`.
+- `--engineering-only` bypassed the whole readiness verdict, including
+  non-waivable warnings. It now forgives missing evidence and nothing else.
+- The CLI resolved its version from whatever `pyproject.toml` sat two directories
+  above the package, reporting a host application's version under a vendored
+  layout and crashing with `KeyError: 'project'` against a poetry-style file.
+- `solve_wind_triangle` returned a negative groundspeed instead of `None` when
+  the headwind exceeded true airspeed.
+- Divert distances were minimised in raw lon/lat degrees before being measured
+  geodesically, over-reporting by up to 23% at high latitude.
+- Schema errors printed one opaque line; the offending field path and message
+  are now shown. YAML syntax errors now report line and column.
+- The checklist could raise `IndexError` on an infeasible estimate with no
+  violation records, replacing the real diagnostic with an internal error and a
+  different exit code than every other format. It also rendered green rows
+  beside a hard estimator failure without naming the failure.
 
 - `GEOFENCE_EVALUATED_2D_ONLY` is emitted only for zones declaring neither
   `floor_m` nor `ceiling_m`. It previously fired whenever any geofence was
@@ -139,7 +198,8 @@ and this project adheres to semantic versioning once public releases begin.
   prior content or absent. A new `CliExitCode.CANCELLED` (`14`) is returned when a
   run receives `SIGTERM`/`SIGINT`, installed by the console-script entrypoint, in
   place of the shell defaults (`143`/`130`). The cancellation contract is
-  documented in `docs/CLI_EXIT_CODES.md` and `docs/VERSIONING_POLICY.md`.
+  documented in the [CLI reference](docs/cli.md#exit-codes) exit-code table and
+  in [Design → Contracts](docs/design.md#contracts).
 - Calibration profiles and parameter fitting (Ticket 083). A new `bvlos-sim
   calibrate VEHICLE TRACE [TRACE ...]` command fits a narrow set of vehicle
   performance parameters from observed flights and emits a versioned,

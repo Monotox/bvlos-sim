@@ -1,9 +1,11 @@
+import json
 from pathlib import Path
 
 import pytest
 import yaml
-from typer.testing import CliRunner
+from typer.testing import CliRunner, Result
 
+import bvlos_sim.adapters.commands.migrate as migrate_command
 from bvlos_sim.adapters.cli import CliExitCode, app
 from bvlos_sim.adapters.io import load_mission
 from bvlos_sim.adapters.migration import MISSION_V6, migrate_mission_v6_to_v7
@@ -21,6 +23,14 @@ def _legacy_payload() -> dict[str, object]:
 
 def _write(path: Path, payload: dict[str, object]) -> None:
     path.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
+
+
+def _error_envelope(result: Result) -> dict[str, object]:
+    """Parse the JSON error envelope every command emits on stdout."""
+    payload = json.loads(result.stdout)
+    assert payload["command"] == "migrate"
+    assert payload["status"] == "error"
+    return payload
 
 
 def test_pure_mission_v6_to_v7_migration_adds_explicit_version() -> None:
@@ -167,7 +177,7 @@ def test_migrate_cli_rejects_non_string_schema_version(tmp_path: Path) -> None:
     result = _RUNNER.invoke(app, ["migrate", str(source), "--dry-run"])
 
     assert result.exit_code == int(CliExitCode.INVALID_INPUT)
-    assert "schema_version must be a string" in result.stderr
+    assert "schema_version must be a string" in _error_envelope(result)["message"]
 
 
 def test_migrate_dry_run_prints_diff_without_writing(tmp_path: Path) -> None:
@@ -243,7 +253,7 @@ def test_migrate_directory_validates_every_file_before_writing(tmp_path: Path) -
     result = _RUNNER.invoke(app, ["migrate", str(tmp_path)])
 
     assert result.exit_code == int(CliExitCode.INVALID_INPUT)
-    assert "whole-volume assessment reference" in result.stderr
+    assert "whole-volume assessment reference" in _error_envelope(result)["message"]
     assert "schema_version" not in yaml.safe_load(valid_source.read_text())
     assert "schema_version" not in yaml.safe_load(invalid_source.read_text())
 
@@ -255,7 +265,7 @@ def test_migrate_rejects_unsupported_input_extension(tmp_path: Path) -> None:
     result = _RUNNER.invoke(app, ["migrate", str(source)])
 
     assert result.exit_code == int(CliExitCode.INVALID_INPUT)
-    assert "use JSON or YAML" in result.stderr
+    assert "use JSON or YAML" in _error_envelope(result)["message"]
 
 
 def test_migrate_backup_preserves_original(tmp_path: Path) -> None:
@@ -277,4 +287,47 @@ def test_migrate_nonexistent_path_uses_invalid_input_exit() -> None:
     result = _RUNNER.invoke(app, ["migrate", "/definitely/missing/mission.yaml"])
 
     assert result.exit_code == int(CliExitCode.INVALID_INPUT)
-    assert "does not exist" in result.stderr
+    assert "does not exist" in _error_envelope(result)["message"]
+
+
+# ---------------------------------------------------------------------------
+# Machine error contract
+#
+# migrate used to be the one command that reported failures as stderr prose
+# with empty stdout, so a wrapper had to special-case it.
+# ---------------------------------------------------------------------------
+
+
+def test_migrate_unsupported_version_emits_error_envelope_on_stdout(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "mission.yaml"
+    payload = _legacy_payload()
+    payload["schema_version"] = "mission.v5"
+    _write(source, payload)
+
+    result = _RUNNER.invoke(app, ["migrate", str(source)])
+
+    assert result.exit_code == int(CliExitCode.INVALID_INPUT)
+    assert "mission.v5" in _error_envelope(result)["message"]
+    assert result.stderr == ""
+
+
+def test_migrate_unexpected_failure_emits_internal_error_envelope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The except-Exception net exits 13 and must report it like every command."""
+    source = tmp_path / "mission.yaml"
+    _write(source, _legacy_payload())
+
+    def _explode(_plan: object) -> None:
+        raise RuntimeError("synthetic write failure")
+
+    monkeypatch.setattr(migrate_command, "_apply_migration", _explode)
+
+    result = _RUNNER.invoke(app, ["migrate", str(source)])
+
+    assert result.exit_code == int(CliExitCode.INTERNAL_ERROR)
+    message = _error_envelope(result)["message"]
+    assert "RuntimeError" in message
+    assert "synthetic write failure" in message
