@@ -1,6 +1,7 @@
 """Shared CLI support for mission assets and scenario execution."""
 
 import contextlib
+import os
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -641,11 +642,15 @@ def _write_output(rendered: str, output: Path | None) -> None:
             return
         atomic_write_text(output, rendered)
     except BrokenPipeError:
-        # The downstream reader (head, less, ...) closed the pipe; close
-        # stdout quietly so interpreter shutdown does not report the failure.
+        # The downstream reader (head, less, ...) closed the pipe. Point stdout at
+        # devnull so any later write and the interpreter shutdown stay quiet, then
+        # return and let the caller's verdict decide the exit code. Exiting 0 here
+        # would invert the contract: `estimate ... | head -1` would report success
+        # for a NO-GO, and only for outputs large enough to fill the pipe buffer.
         with contextlib.suppress(OSError):
-            sys.stdout.close()
-        raise typer.Exit(code=0) from None
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, sys.stdout.fileno())
+        return
     except AtomicWriteDurabilityError as exc:
         raise OutputWriteError(
             "Output was replaced, but filesystem durability could not be confirmed."
