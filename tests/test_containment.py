@@ -214,3 +214,51 @@ def test_containment_output_rejects_contradictory_scope_artifact() -> None:
             required_robustness=ContainmentRobustness.LOW,
             within_specific_category_method_scope=False,
         )
+
+
+# --- adjacent-area coverage boundary --------------------------------------
+#
+# Mutation testing showed the adjacent-area limit could be scaled to 0.9x at
+# the coverage test with the whole suite still green: the only test of that
+# branch used a Ground Risk Buffer sitting exactly on a clamped 5 km limit, so
+# nothing constrained the predicate from the permissive side. These tests use
+# an unclamped limit and move the buffer across it by 0.1%, because claiming
+# the buffer already covers the adjacent area is what excuses the operation
+# from assessing that area at all.
+
+_UNCLAMPED_SPEED_MPS = 30.0
+
+
+@pytest.mark.parametrize(
+    ("buffer_factor", "expected_method"),
+    [
+        (0.999, ContainmentMethod.TABLES_8_TO_13),
+        (1.0, ContainmentMethod.GRB_COVERS_ADJACENT_AREA),
+        (1.001, ContainmentMethod.GRB_COVERS_ADJACENT_AREA),
+    ],
+)
+def test_adjacent_area_coverage_boundary(
+    buffer_factor: float, expected_method: ContainmentMethod
+) -> None:
+    """A buffer 0.1% short of the limit does not cover the adjacent area.
+
+    A limit quietly scaled down (0.9x) would let a buffer that stops 500 m
+    short of the three-minute flyaway distance skip the adjacent-area
+    assessment entirely.
+    """
+    limit_m = adjacent_area_outer_limit_m(_UNCLAMPED_SPEED_MPS)
+    assert 5_000.0 < limit_m < 35_000.0, "the limit must not be clamped"
+
+    requirement = derive_containment_requirement(
+        aircraft_mass_kg=10.0,
+        characteristic_dimension_m=3.0,
+        max_speed_mps=_UNCLAMPED_SPEED_MPS,
+        sail=Sail.II,
+        footprint=_footprint(ground_risk_buffer_m=limit_m * buffer_factor),
+        # Above a 1 km buffer the assembly limit is no longer applicable.
+        evidence=_evidence(assembly=OutdoorAssemblyCategory.NOT_APPLICABLE),
+    )
+
+    assert requirement.method == expected_method
+    covered = expected_method is ContainmentMethod.GRB_COVERS_ADJACENT_AREA
+    assert requirement.adjacent_area_assessment_required is not covered

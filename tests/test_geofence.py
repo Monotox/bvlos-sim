@@ -18,7 +18,7 @@ from bvlos_sim.estimator import (
     try_estimate_mission_distance_time,
 )
 from tests.helpers import make_mission, make_vehicle
-from bvlos_sim.schemas.mission import MissionAction, RouteItem
+from bvlos_sim.schemas.mission import AltitudeReference, MissionAction, RouteItem
 
 
 def _zone(
@@ -848,3 +848,70 @@ def test_forbidden_zone_a_real_distance_away_is_not_a_conflict() -> None:
 
     assert result.status == EstimateStatus.SUCCESS
     assert result.geofence is not None and result.geofence.conflicts == []
+
+
+# --- required-zone ceiling boundary ---------------------------------------
+#
+# Mutation testing showed a required zone's ceiling could be raised by 1.1x
+# with the whole suite still green. The only altitude-containment test flew a
+# 120 m route through a zone capped at 150 m and relied on the floor at 100 m
+# to fail it, so nothing constrained the ceiling comparison near the ceiling.
+# These tests hold the zone at 0-150 m and move the top of the route across it
+# by 0.1%.
+
+_CORRIDOR_CEILING_M = 150.0
+
+
+def _required_corridor(ceiling_m: float):
+    """A required zone that covers the whole route horizontally."""
+    return _zone(
+        zone_id="corridor",
+        kind=GeofenceKind.REQUIRED,
+        exterior=_box(lat_lo=51.99, lat_hi=52.01, lon_lo=3.99, lon_hi=4.01),
+        floor_m=0.0,
+        ceiling_m=ceiling_m,
+    )
+
+
+def _mission_topping_out_at(altitude_amsl_m: float):
+    """A single climbing leg whose highest point is exactly the given altitude."""
+    mission = make_mission()
+    mission.constraints.require_rth_reserve = False
+    mission.route = [
+        RouteItem(
+            id="east",
+            action=MissionAction.WAYPOINT,
+            lat=52.0,
+            lon=4.005,
+            altitude_reference=AltitudeReference.AMSL,
+            altitude_m=altitude_amsl_m,
+        )
+    ]
+    return mission
+
+
+@pytest.mark.parametrize(
+    ("altitude_amsl_m", "expected_feasible"),
+    [
+        (_CORRIDOR_CEILING_M * 0.999, True),
+        (_CORRIDOR_CEILING_M, True),
+        (_CORRIDOR_CEILING_M * 1.001, False),
+    ],
+)
+def test_required_zone_ceiling_boundary(
+    altitude_amsl_m: float, expected_feasible: bool
+) -> None:
+    """Touching the ceiling stays inside the zone; 0.1% above it does not."""
+    result = try_estimate_mission_distance_time(
+        _mission_topping_out_at(altitude_amsl_m),
+        make_vehicle(),
+        geofences=[_required_corridor(_CORRIDOR_CEILING_M)],
+    )
+
+    assert result.geofence is not None
+    assert result.geofence.is_feasible is expected_feasible
+    assert (result.geofence.conflicts == []) is expected_feasible
+    if not expected_feasible:
+        conflict = result.geofence.conflicts[0]
+        assert conflict.code == FailureCode.ROUTE_EXITS_REQUIRED_ZONE
+        assert conflict.zone_id == "corridor"

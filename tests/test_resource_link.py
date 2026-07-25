@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 
+import pytest
 import yaml
 from typer.testing import CliRunner
 
@@ -361,3 +362,59 @@ def test_declaring_a_resource_system_does_not_void_capacity_derating() -> None:
     # gate above is the derating and not a blanket tightening.
     assert run(with_resource=False, derated=False).status == EstimateStatus.SUCCESS
     assert run(with_resource=True, derated=False).status == EstimateStatus.SUCCESS
+
+
+# --- link range boundary --------------------------------------------------
+#
+# Mutation testing showed a link's maximum range could be scaled by 1.1 with
+# the whole suite still green: every range test declared a 1 m link against a
+# multi-hundred-metre route, so nothing constrained the predicate near the
+# range it enforces. These tests solve for the greatest distance from home the
+# route actually reaches and then move the declared range across it by 0.1%.
+
+
+def _link_run(max_range_m: float):
+    mission = make_mission()
+    mission.link_systems = [
+        LinkSystemConfig.model_validate(
+            {
+                "link_id": "radio",
+                "kind": "direct_radio",
+                "max_range_m": max_range_m,
+            }
+        )
+    ]
+    return try_estimate_mission_distance_time(mission, make_vehicle())
+
+
+def _max_observed_home_distance_m() -> float:
+    """The furthest the route gets from home, measured by the link check itself."""
+    result = _link_run(1_000_000.0)
+    assert result.link is not None and result.link.is_feasible is True
+    return result.link.systems[0].max_observed_range_m
+
+
+@pytest.mark.parametrize(
+    ("range_factor", "expected_feasible"),
+    [(0.999, False), (1.0, True), (1.001, True)],
+)
+def test_link_range_boundary(range_factor: float, expected_feasible: bool) -> None:
+    """A range that exactly covers the furthest point is enough; 0.1% less is not."""
+    observed_m = _max_observed_home_distance_m()
+    result = _link_run(observed_m * range_factor)
+
+    assert result.link is not None
+    assert result.link.is_feasible is expected_feasible
+    assert result.link.systems[0].max_observed_range_m == pytest.approx(observed_m)
+    assert result.link.systems[0].limiting_reason == (
+        None if expected_feasible else "link_range_exceeded"
+    )
+
+
+def test_link_range_a_tenth_of_a_percent_short_is_infeasible() -> None:
+    """A range quietly scaled up (1.1x) still passes every far-from-boundary test."""
+    result = _link_run(_max_observed_home_distance_m() * 0.999)
+
+    assert result.status == EstimateStatus.INFEASIBLE
+    assert result.failure is not None
+    assert result.failure.code == FailureCode.LINK_FEASIBILITY_FAILED

@@ -185,6 +185,56 @@ def test_sustained_wind_at_limit_is_feasible() -> None:
     assert result.weather.is_feasible
 
 
+# --- sustained wind limit boundary ----------------------------------------
+#
+# Mutation testing showed the sustained-wind limit could be scaled by 1.1 with
+# the whole suite still green. Every wind test flew far from the limit it
+# enforces: the infeasible case used a 100% overshoot (limit 5 m/s, wind
+# 10 m/s) and the feasible cases sat at 10/10 or under half the limit, so
+# nothing constrained the predicate in between. These tests hold the observed
+# wind at exactly 10 m/s and move the mission limit across it by 0.1%, so a
+# limit that drifts in the permissive direction fails here.
+
+
+@pytest.mark.parametrize(
+    ("max_wind_mps", "expected_feasible"),
+    [(9.99, False), (10.0, True), (10.01, True)],
+)
+def test_sustained_wind_limit_boundary(
+    max_wind_mps: float, expected_feasible: bool
+) -> None:
+    """The verdict flips at the declared limit, not a tenth above it."""
+    result = try_estimate_mission_distance_time(
+        _transit_mission(max_wind_mps=max_wind_mps),
+        make_vehicle(),
+        wind_provider=ConstantWindProvider(10.0, 0.0),
+    )
+
+    assert result.weather is not None
+    assert result.weather.worst_wind_speed_mps == pytest.approx(10.0)
+    assert result.weather.is_feasible is expected_feasible
+
+
+def test_sustained_wind_a_tenth_of_a_percent_over_the_limit_is_infeasible() -> None:
+    """The violation must name the limit it was measured against.
+
+    A limit quietly scaled up (1.1x) still passes every far-from-boundary
+    test; it cannot report a violation against a limit it never applied.
+    """
+    result = try_estimate_mission_distance_time(
+        _transit_mission(max_wind_mps=9.99),
+        make_vehicle(),
+        wind_provider=ConstantWindProvider(10.0, 0.0),
+    )
+
+    assert result.status == EstimateStatus.INFEASIBLE
+    assert result.failure is not None
+    assert result.failure.code == FailureCode.WIND_LIMIT_EXCEEDED
+    assert result.weather is not None
+    assert result.weather.violations[0].limit_mps == pytest.approx(9.99)
+    assert result.weather.violations[0].observed_mps == pytest.approx(10.0)
+
+
 def test_vertical_leg_is_included_in_sustained_wind_check() -> None:
     mission = _transit_mission(max_wind_mps=5.0)
     vertical = mission.route[0]
