@@ -4,11 +4,16 @@ The public estimator API stays here, while context assembly, route-item
 dispatch, and leg estimation are delegated to smaller execution modules.
 """
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
+from math import atan2, cos, degrees, hypot, radians, sin, sqrt
 
+from pyproj import Geod
+
+from bvlos_sim.estimator.core.constants import SECONDS_PER_HOUR
 from bvlos_sim.estimator.core.enums import EstimateStatus, FailureKind, WarningCode
 from bvlos_sim.estimator.core.errors import EstimatorError
 from bvlos_sim.estimator.core.geofence import GeofenceZone
+from bvlos_sim.estimator.core.obstacle import Obstacle
 from bvlos_sim.estimator.core.landing_zone import LandingZone
 from bvlos_sim.estimator.core.options import EstimationOptions
 from bvlos_sim.estimator.core.results import (
@@ -33,6 +38,7 @@ from bvlos_sim.estimator.execution.energy import evaluate_energy_feasibility
 from bvlos_sim.estimator.execution.executors import execute_route_item
 from bvlos_sim.estimator.execution.geofence import evaluate_geofence_feasibility
 from bvlos_sim.estimator.execution.ground_risk import compute_ground_risk
+from bvlos_sim.estimator.execution.sora import validate_ground_risk_footprint
 from bvlos_sim.estimator.execution.landing_zone import evaluate_landing_zone_reachability
 from bvlos_sim.estimator.execution.obstacle import evaluate_obstacle_clearance
 from bvlos_sim.estimator.execution.resource_link import (
@@ -157,20 +163,7 @@ def run_estimation(
         link=link_evaluation.link,
     )
 
-    if context.geofences is not None and not context.geofences:
-        context.warnings.append(
-            EstimatorWarning(
-                code=WarningCode.GEOFENCE_ZERO_ZONES,
-                message=(
-                    "A geofence file is configured but contains zero zones; "
-                    "the clearance check evaluated no airspace. Verify the "
-                    "fetch produced real coverage before trusting this PASS."
-                ),
-                leg_index=None,
-                route_item_index=None,
-                route_item_id=None,
-            )
-        )
+    _warn_for_vacuous_geofence_evidence(context)
     if context.geofences:
         unbounded = [
             zone.id
@@ -291,18 +284,254 @@ def run_estimation(
         ),
     )
     context.warnings.extend(ground_risk_warnings)
+    _check_ground_risk_footprint(context, result)
     return result.model_copy(
         update={"ground_risk": ground_risk, "warnings": context.warnings}
     )
 
 
-def _warn_for_vacuous_obstacle_evidence(context: EstimationContext) -> None:
-    """Refuse to let an empty or zero-width obstacle check read as proven-clear.
+def _check_ground_risk_footprint(
+    context: EstimationContext, result: MissionEstimate
+) -> None:
+    """Hold a declared ground-risk footprint to the invariants SORA states for it.
 
-    An obstacle provider that yields nothing, or obstacles whose whole keep-out
-    volume is zero wide, produces `is_feasible=True` and satisfies the
-    checklist's obstacle-evidence gate while proving nothing about masts, towers
-    or power lines on the route.
+    ``population_assessment_buffer_m`` is copied straight out of the mission's own
+    ``sora.ground_risk_footprint``, and the readiness gate accepts any positive
+    value as ground-risk evidence. Without this check a mission could shrink its
+    declared footprint to millimetres, sample a corridor too narrow to contain
+    anything, and report a low iGRC as proven evidence — so the estimate path
+    applies the same rules the ``sora`` command already enforces.
+    """
+    if context.mission.sora is None or context.mission.sora.ground_risk_footprint is None:
+        return
+    try:
+        validate_ground_risk_footprint(
+            context.mission, result, terrain_provider=context.terrain_provider
+        )
+    except ValueError as exc:
+        context.warnings.append(
+            EstimatorWarning(
+                code=WarningCode.GROUND_RISK_FOOTPRINT_INVALID,
+                message=(
+                    f"Declared sora.ground_risk_footprint is not usable as "
+                    f"ground-risk evidence: {exc}"
+                ),
+            )
+        )
+
+
+def _contingency_reach_m(context: EstimationContext) -> float:
+    """Outer bound on how far the aircraft can get from its planned route.
+
+    A full pack burned at cruise power is the longest flight the vehicle can
+    achieve, and cruise speed is the ground distance that buys, so the product
+    is the greatest distance any divert or return-to-home could ever cover from
+    a point on the route. Both fields are mandatory and strictly positive in the
+    schema, so this is always computable. Anything beyond this radius cannot be
+    reached even by pointing the aircraft straight at it and flying until the
+    battery is flat, which is what makes it the right scale for a relevance
+    test: evidence about ground the aircraft cannot occupy is evidence about
+    another mission.
+    """
+
+    energy = context.vehicle.energy
+    endurance_s = energy.battery_capacity_wh / energy.cruise_power_w * SECONDS_PER_HOUR
+    return endurance_s * context.vehicle.performance.cruise_speed_mps
+
+
+def _route_relevance_envelope(
+    context: EstimationContext,
+) -> tuple[float, float, float] | None:
+    """Return the route's centre and the radius that encloses it, in metres.
+
+    The centre is averaged over unit vectors rather than over degrees, because a
+    mean of longitudes puts a route straddling the antimeridian on the opposite
+    side of the planet. Returns None when there is no route to derive a centre
+    from, which leaves the relevance checks silent rather than guessing.
+    """
+
+    vertices = [
+        coordinate
+        for leg in context.route_legs
+        for coordinate in ((leg.start_lat, leg.start_lon), (leg.end_lat, leg.end_lon))
+    ]
+    if not vertices:
+        return None
+    x = y = z = 0.0
+    for latitude, longitude in vertices:
+        latitude_rad = radians(latitude)
+        longitude_rad = radians(longitude)
+        x += cos(latitude_rad) * cos(longitude_rad)
+        y += cos(latitude_rad) * sin(longitude_rad)
+        z += sin(latitude_rad)
+    if sqrt(x * x + y * y + z * z) == 0.0:
+        # Antipodal vertices cancel out and leave no meaningful centre. No route
+        # a small aircraft can fly does this, and a bogus centre would be worse
+        # than no check at all.
+        return None
+    centre_lat = degrees(atan2(z, hypot(x, y)))
+    centre_lon = degrees(atan2(y, x))
+    radius_m = max(
+        _geodesic_distance_m(context.geod, centre_lat, centre_lon, latitude, longitude)
+        for latitude, longitude in vertices
+    )
+    return centre_lat, centre_lon, radius_m
+
+
+def _geodesic_distance_m(
+    geod: Geod,
+    from_lat: float,
+    from_lon: float,
+    to_lat: float,
+    to_lon: float,
+) -> float:
+    _, _, distance_m = geod.inv(from_lon, from_lat, to_lon, to_lat)
+    return abs(float(distance_m))
+
+
+def _any_coordinate_within_envelope(
+    context: EstimationContext,
+    envelope: tuple[float, float, float],
+    margin_m: float,
+    coordinates: Iterable[tuple[float, float]],
+) -> bool:
+    centre_lat, centre_lon, radius_m = envelope
+    limit_m = radius_m + margin_m
+    return any(
+        _geodesic_distance_m(context.geod, centre_lat, centre_lon, latitude, longitude)
+        <= limit_m
+        for latitude, longitude in coordinates
+    )
+
+
+def _warn_for_vacuous_geofence_evidence(context: EstimationContext) -> None:
+    """Refuse to let an empty or far-away geofence check read as proven-clear.
+
+    Counting zones proves nothing on its own. A file holding a single zone on
+    the far side of the planet reports `0 conflicts across 1 zone(s)` and passes
+    the checklist's geofence-evidence gate byte-identically to a file that
+    actually describes the airspace being flown, so the count test alone let one
+    irrelevant polygon stand in for real coverage.
+    """
+
+    if context.geofences is None:
+        return
+    if not context.geofences:
+        context.warnings.append(
+            EstimatorWarning(
+                code=WarningCode.GEOFENCE_ZERO_ZONES,
+                message=(
+                    "A geofence file is configured but contains zero zones; "
+                    "the clearance check evaluated no airspace. Verify the "
+                    "fetch produced real coverage before trusting this PASS."
+                ),
+                leg_index=None,
+                route_item_index=None,
+                route_item_id=None,
+            )
+        )
+        return
+    envelope = _route_relevance_envelope(context)
+    if envelope is None:
+        return
+    # A zone conflicts only when the route enters it, so there is no declared
+    # buffer to widen the envelope with the way an obstacle's keep-out volume
+    # does. Reach alone decides.
+    margin_m = _contingency_reach_m(context)
+    if any(
+        _any_coordinate_within_envelope(
+            context,
+            envelope,
+            margin_m,
+            (
+                (coordinate.lat, coordinate.lon)
+                for polygon in zone.geometry.polygons
+                for coordinate in polygon.exterior
+            ),
+        )
+        for zone in context.geofences
+    ):
+        return
+    context.warnings.append(
+        EstimatorWarning(
+            code=WarningCode.GEOFENCE_COVERAGE_MISSING,
+            message=(
+                f"A geofence file is configured and holds "
+                f"{len(context.geofences)} zone(s), but none lies within "
+                f"{margin_m / 1000.0:.1f} km of the route — the furthest this "
+                "aircraft could divert from it. The clearance check evaluated "
+                "no airspace the mission can reach. Re-fetch geofences for the "
+                "area actually being flown before trusting this PASS."
+            ),
+            leg_index=None,
+            route_item_index=None,
+            route_item_id=None,
+        )
+    )
+
+
+def _warn_for_obstacles_outside_route_envelope(
+    context: EstimationContext, obstacles: list[Obstacle]
+) -> None:
+    """Warn when every loaded obstacle sits beyond any distance the route reaches.
+
+    The counterpart of the zero-feature guard: `0 violations across 1
+    obstacle(s)` reads as proven-clear whether that obstacle is the mast beside
+    the corridor or one 15 000 km away, so the count alone cannot be the test.
+    """
+
+    envelope = _route_relevance_envelope(context)
+    if envelope is None:
+        return
+    clearance_m = context.mission.constraints.min_obstacle_clearance_m or 0.0
+    reach_m = _contingency_reach_m(context)
+    widest_margin_m = reach_m
+    for obstacle in obstacles:
+        # An obstacle is capable of conflicting out to its own keep-out width,
+        # so that width sets a floor on the envelope even for an aircraft whose
+        # reach is shorter than its declared clearance.
+        margin_m = max(
+            clearance_m + obstacle.radius_m + obstacle.uncertainty_m, reach_m
+        )
+        widest_margin_m = max(widest_margin_m, margin_m)
+        if _any_coordinate_within_envelope(
+            context, envelope, margin_m, _obstacle_coordinates(obstacle)
+        ):
+            return
+    context.warnings.append(
+        EstimatorWarning(
+            code=WarningCode.OBSTACLE_COVERAGE_MISSING,
+            message=(
+                f"An obstacle file is configured and holds {len(obstacles)} "
+                f"obstacle(s), but none lies within "
+                f"{widest_margin_m / 1000.0:.1f} km of the route — the furthest "
+                "this aircraft could divert from it. The clearance check "
+                "evaluated no vertical structure the mission can reach. "
+                "Re-fetch obstacles for the area actually being flown before "
+                "trusting this PASS."
+            ),
+            leg_index=None,
+            route_item_index=None,
+            route_item_id=None,
+        )
+    )
+
+
+def _obstacle_coordinates(obstacle: Obstacle) -> Iterable[tuple[float, float]]:
+    geometry = obstacle.geometry
+    if geometry.polygon is not None:
+        return [(point.lat, point.lon) for point in geometry.polygon.exterior]
+    return [(point.lat, point.lon) for point in geometry.points]
+
+
+def _warn_for_vacuous_obstacle_evidence(context: EstimationContext) -> None:
+    """Refuse to let an empty, far-away or zero-width obstacle check read as clear.
+
+    An obstacle provider that yields nothing, obstacles that all sit outside any
+    distance the route can reach, or obstacles whose whole keep-out volume is
+    zero wide, produce `is_feasible=True` and satisfy the checklist's
+    obstacle-evidence gate while proving nothing about masts, towers or power
+    lines on the route.
     """
 
     provider = context.obstacle_provider
@@ -343,6 +572,7 @@ def _warn_for_vacuous_obstacle_evidence(context: EstimationContext) -> None:
             )
         )
         return
+    _warn_for_obstacles_outside_route_envelope(context, obstacles)
     clearance_m = context.mission.constraints.min_obstacle_clearance_m or 0.0
     if clearance_m > 0.0:
         return
@@ -390,9 +620,28 @@ def _check_energy_model_calibration(context: EstimationContext) -> None:
 
 
 def _check_max_wind(context: EstimationContext) -> None:
-    """Emit a warning for each leg where measured wind exceeds vehicle max_wind_mps."""
+    """Emit a warning for each leg where measured wind exceeds vehicle max_wind_mps.
+
+    When the field is undeclared but wind was actually evaluated, the aircraft's
+    own wind envelope is unverifiable rather than satisfied. Staying silent there
+    let an operator delete one optional line from the vehicle file and achieve
+    exactly what ``accepted_warning_codes`` refuses to allow for
+    ``MAX_WIND_EXCEEDED``, so the undeclared case blocks the GO too.
+    """
     max_wind = context.vehicle.performance.max_wind_mps
     if max_wind is None:
+        if any(leg.wind_speed_mps is not None for leg in context.route_legs):
+            context.warnings.append(
+                EstimatorWarning(
+                    code=WarningCode.VEHICLE_WIND_ENVELOPE_UNDECLARED,
+                    message=(
+                        "Wind was evaluated for this mission, but "
+                        "vehicle.performance.max_wind_mps is undeclared, so the "
+                        "aircraft's wind envelope cannot be checked. Declare it to "
+                        "make the limit verifiable."
+                    ),
+                )
+            )
         return
     for leg in context.route_legs:
         if leg.wind_speed_mps is not None and leg.wind_speed_mps > max_wind:

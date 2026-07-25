@@ -83,7 +83,9 @@ class WarningCode(StrEnum):
     ROUTE_ACTIONS_AFTER_RTL = "ROUTE_ACTIONS_AFTER_RTL"
     GEOFENCE_EVALUATED_2D_ONLY = "GEOFENCE_EVALUATED_2D_ONLY"
     GEOFENCE_ZERO_ZONES = "GEOFENCE_ZERO_ZONES"
+    GEOFENCE_COVERAGE_MISSING = "GEOFENCE_COVERAGE_MISSING"
     OBSTACLE_ZERO_FEATURES = "OBSTACLE_ZERO_FEATURES"
+    OBSTACLE_COVERAGE_MISSING = "OBSTACLE_COVERAGE_MISSING"
     OBSTACLE_KEEP_OUT_NOT_CONFIGURED = "OBSTACLE_KEEP_OUT_NOT_CONFIGURED"
     DEPARTURE_TIME_MISSING = "DEPARTURE_TIME_MISSING"
     DIVERT_ENERGY_TAS_ONLY = "DIVERT_ENERGY_TAS_ONLY"
@@ -91,16 +93,22 @@ class WarningCode(StrEnum):
     POPULATION_DENSITY_DIMENSION_MISSING = "POPULATION_DENSITY_DIMENSION_MISSING"
     GUST_DATA_UNAVAILABLE = "GUST_DATA_UNAVAILABLE"
     ENERGY_MODEL_UNCALIBRATED = "ENERGY_MODEL_UNCALIBRATED"
+    GROUND_RISK_FOOTPRINT_INVALID = "GROUND_RISK_FOOTPRINT_INVALID"
+    VEHICLE_WIND_ENVELOPE_UNDECLARED = "VEHICLE_WIND_ENVELOPE_UNDECLARED"
 
 
 # Warnings that report an exceedance of a limit the vehicle profile itself
-# declares. Acknowledging one would let a mission file waive the aircraft's own
-# envelope, so mission.constraints.accepted_warning_codes rejects them and they
-# keep blocking the operational GO verdict.
+# declares, or an evidence declaration that fails its own invariants.
+# Acknowledging one would let a mission file waive the aircraft's own envelope,
+# or waive the check on a footprint the same file declares, so
+# mission.constraints.accepted_warning_codes rejects them and they keep blocking
+# the operational GO verdict.
 NON_WAIVABLE_WARNING_CODES = frozenset(
     {
         WarningCode.MAX_WIND_EXCEEDED.value,
         WarningCode.RESERVE_BELOW_FAILSAFE_ABORT_THRESHOLD.value,
+        WarningCode.GROUND_RISK_FOOTPRINT_INVALID.value,
+        WarningCode.VEHICLE_WIND_ENVELOPE_UNDECLARED.value,
     }
 )
 
