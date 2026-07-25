@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import importlib.util
+import json
+import shutil
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 from typer.testing import CliRunner
@@ -20,7 +24,12 @@ from bvlos_sim.adapters.release import (
     roll_changelog,
     set_pyproject_version,
 )
-from bvlos_sim.adapters.version import resolved_package_version, tool_version
+from bvlos_sim.adapters import version as version_module
+from bvlos_sim.adapters.version import (
+    TOOL_VERSION_ENV,
+    resolved_package_version,
+    tool_version,
+)
 
 runner = CliRunner()
 
@@ -244,6 +253,142 @@ def test_tool_version_is_pinned_placeholder_under_tests() -> None:
 def test_resolved_package_version_is_real_semver() -> None:
     # The live version is asserted here, separately from the fixtures.
     parse_version(resolved_package_version())
+
+
+# ---------------------------------------------------------------------------
+# Version resolution in a vendored layout
+#
+# The package resolves its version from the pyproject.toml sitting two levels
+# above itself. In a source checkout that is this repository's own file. In a
+# vendored deployment — pip install --target, a Lambda layer, a PEX — the
+# package sits inside the host application's tree and the file found there is
+# the host's.
+# ---------------------------------------------------------------------------
+
+
+def _pin_checkout_root(monkeypatch: pytest.MonkeyPatch, root: Path) -> None:
+    monkeypatch.setattr(version_module, "_CHECKOUT_ROOT", root)
+
+
+def _vendored_version_module(tmp_path: Path, pyproject: str) -> ModuleType:
+    """Import a copy of version.py laid out the way a vendored install leaves it.
+
+    The module derives the checkout root from its own location, so the faithful
+    reproduction of ``pip install --target ./vendored`` is the layout itself:
+    the package under ``<root>/bvlos_sim/adapters/`` and the host application's
+    pyproject.toml sitting at ``<root>``.
+    """
+    package_dir = tmp_path / "vendored" / "bvlos_sim" / "adapters"
+    package_dir.mkdir(parents=True)
+    module_path = package_dir / "version.py"
+    shutil.copy(Path(version_module.__file__), module_path)
+    (package_dir.parents[1] / "pyproject.toml").write_text(pyproject, encoding="utf-8")
+
+    spec = importlib.util.spec_from_file_location("vendored_version", module_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_vendored_copy_ignores_a_host_pep621_pyproject(tmp_path: Path) -> None:
+    module = _vendored_version_module(
+        tmp_path, '[project]\nname = "host-app"\nversion = "9.9.9"\n'
+    )
+
+    assert module.resolved_package_version() != "9.9.9"
+
+
+def test_vendored_copy_survives_a_poetry_style_host_pyproject(tmp_path: Path) -> None:
+    """A host with no ``[project]`` table used to kill every command on import."""
+    module = _vendored_version_module(
+        tmp_path, '[tool.poetry]\nname = "host-app"\nversion = "9.9.9"\n'
+    )
+
+    parse_version(module.resolved_package_version())
+
+
+def test_in_tree_pyproject_wins_over_installed_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A dev checkout reports what the tree declares, not what was installed."""
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "bvlos-sim"\nversion = "42.0.0"\n', encoding="utf-8"
+    )
+    _pin_checkout_root(monkeypatch, tmp_path)
+
+    assert resolved_package_version() == "42.0.0"
+
+
+def test_underscored_distribution_name_is_still_this_package(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "BVLOS_Sim"\nversion = "42.0.0"\n', encoding="utf-8"
+    )
+    _pin_checkout_root(monkeypatch, tmp_path)
+
+    assert resolved_package_version() == "42.0.0"
+
+
+def test_host_application_version_is_never_reported_as_ours(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Vendored next to a host app, its version must not become our provenance."""
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "host-app"\nversion = "9.9.9"\n', encoding="utf-8"
+    )
+    _pin_checkout_root(monkeypatch, tmp_path)
+
+    assert resolved_package_version() != "9.9.9"
+    parse_version(resolved_package_version())
+
+
+@pytest.mark.parametrize(
+    "contents",
+    [
+        pytest.param(
+            '[tool.poetry]\nname = "host-app"\nversion = "9.9.9"\n', id="poetry_style"
+        ),
+        pytest.param("[project\nname = ", id="malformed_toml"),
+        pytest.param('[project]\nname = "bvlos-sim"\n', id="no_version"),
+        pytest.param('[project]\nname = "bvlos-sim"\nversion = 7\n', id="version_not_a_string"),
+        pytest.param("project = 3\n", id="project_not_a_table"),
+    ],
+)
+def test_unusable_neighbouring_pyproject_never_crashes_the_cli(
+    contents: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A host file we cannot read must fall through, not kill every command."""
+    (tmp_path / "pyproject.toml").write_text(contents, encoding="utf-8")
+    _pin_checkout_root(monkeypatch, tmp_path)
+
+    parse_version(resolved_package_version())
+
+
+def test_missing_pyproject_falls_back_to_installed_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _pin_checkout_root(monkeypatch, tmp_path)
+
+    parse_version(resolved_package_version())
+
+
+def test_read_only_command_survives_a_poetry_style_host_pyproject(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """schema-versions is documented as always exiting 0; it used to raise KeyError."""
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.poetry]\nname = "host-app"\nversion = "9.9.9"\n', encoding="utf-8"
+    )
+    _pin_checkout_root(monkeypatch, tmp_path)
+    # The suite pins the embedded version; drop the pin so resolution really runs.
+    monkeypatch.delenv(TOOL_VERSION_ENV, raising=False)
+
+    result = runner.invoke(app, ["schema-versions"])
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["tool_version"] != "9.9.9"
 
 
 __all__: list[str] = []

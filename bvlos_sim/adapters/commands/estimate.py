@@ -39,6 +39,7 @@ from bvlos_sim.adapters.geojson_export import build_geojson_export
 from bvlos_sim.adapters.io import InputDocument, InputLoadError, load_mission, load_vehicle
 from bvlos_sim.adapters.kml_export import build_kml_export
 from bvlos_sim.adapters.assets.landing_zone_geojson import LandingZoneLoadError
+from bvlos_sim.adapters.operational_readiness import evaluate_operational_readiness
 from bvlos_sim.adapters.preflight import (
     check_file,
     emit_preflight,
@@ -58,6 +59,7 @@ from bvlos_sim.estimator import (
     MissionEstimate,
     WindProvider,
 )
+from bvlos_sim.estimator.core.enums import NON_WAIVABLE_WARNING_CODES
 from bvlos_sim.schemas.mission import MissionPlan
 from bvlos_sim.schemas.vehicle import VehicleProfile
 
@@ -65,6 +67,11 @@ _FAILURE_KIND_EXIT_CODES = {
     FailureKind.INFEASIBLE: cli.CliExitCode.INFEASIBLE,
     FailureKind.UNSUPPORTED: cli.CliExitCode.UNSUPPORTED,
 }
+
+# Name evaluate_operational_readiness() gives the roll-up of every warning the
+# mission has not accepted. It is the one failed check --engineering-only may
+# relax, and only down to the codes that cannot be waived at all.
+_WARNINGS_READINESS_CHECK = "warnings"
 
 
 def _split_sensitivity_steps(raw: str, option_name: str) -> list[str]:
@@ -246,13 +253,45 @@ def _render_estimate_error_output(
     return _render_output(_envelope_output_format(output_format), envelope)
 
 
+def _engineering_only_blockers(result: MissionEstimate) -> list[str]:
+    """Return what still blocks success once missing evidence is forgiven.
+
+    ``--engineering-only`` exists to analyse a mission whose operational
+    evidence has not been assembled yet, so it forgives missing evidence and
+    the warnings it is expected to produce along the way. It cannot forgive a
+    check that ran and failed, and it cannot forgive a non-waivable warning
+    code: those report the aircraft exceeding a limit its own profile declares,
+    or evidence failing its own invariants, which is why the mission schema
+    refuses to let an operator accept them either. Bypassing the whole verdict
+    made the flag a way to exit ``0`` on a mission the checklist prints as
+    NO-GO.
+    """
+    readiness = evaluate_operational_readiness(result)
+    blockers = [
+        check
+        for check in readiness.failed_checks
+        if check != _WARNINGS_READINESS_CHECK
+    ]
+    blockers.extend(
+        code
+        for code in readiness.warning_codes
+        if code in NON_WAIVABLE_WARNING_CODES
+    )
+    return blockers
+
+
 def _exit_code_for_result(
     result: MissionEstimate,
     *,
     engineering_only: bool = False,
 ) -> cli.CliExitCode:
     if result.status == EstimateStatus.SUCCESS:
-        if not engineering_only and not checklist_is_go(result):
+        is_acceptable = (
+            not _engineering_only_blockers(result)
+            if engineering_only
+            else checklist_is_go(result)
+        )
+        if not is_acceptable:
             return cli.CliExitCode.INFEASIBLE
         return cli.CliExitCode.SUCCESS
     failure = result.failure
@@ -339,14 +378,17 @@ def _run_estimate_preflight(
 
 
 def estimate(
+    # Deliberately not resolve_path=True: the path reaches the error envelope's
+    # diagnostic context, and an absolute one made two CI checkouts of identical
+    # inputs produce different canonical-JSON digests. Relative paths still open
+    # correctly, and mission assets still resolve against the mission's own
+    # directory.
     mission: Path = typer.Argument(
         ...,
-        resolve_path=True,
         help="Path to mission.v7 YAML file.",
     ),
     vehicle: Path = typer.Argument(
         ...,
-        resolve_path=True,
         help="Path to vehicle profile YAML file.",
     ),
     format: OutputFormat = typer.Option(
@@ -365,14 +407,16 @@ def estimate(
         "--engineering-only",
         help=(
             "Return success for a computationally feasible estimate even when "
-            "operational evidence is missing. Default behavior is fail-closed "
-            "GO/NO-GO evaluation for every output format."
+            "operational evidence is missing. A check that ran and failed, and "
+            "any non-waivable warning code, still exit INFEASIBLE. Default "
+            "behavior is fail-closed GO/NO-GO evaluation for every output format."
         ),
     ),
     calibration: Path | None = typer.Option(
         None,
         "--calibration",
-        resolve_path=True,
+        # Left unresolved for the same reason as the mission and vehicle
+        # arguments: a failed load reports this path in the error envelope.
         help=(
             "Optional calibration-profile.v1 JSON to layer on the vehicle. "
             "Overrides matching performance fields; must reference this vehicle_id."

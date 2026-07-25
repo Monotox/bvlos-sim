@@ -186,13 +186,21 @@ def migrate(
             typer.echo(plan.message)
         raise typer.Exit(code=int(cli.CliExitCode.SUCCESS))
     except (OSError, ValueError) as exc:
-        typer.echo(f"Error: {exc}", err=True)
-        raise typer.Exit(code=int(cli.CliExitCode.INVALID_INPUT)) from exc
+        # Same JSON error envelope on stdout as every other command, so a
+        # wrapper reads one contract instead of parsing migrate's stderr prose.
+        cli._exit_with_cli_error(
+            str(exc),
+            command="migrate",
+            code=cli.CliExitCode.INVALID_INPUT,
+        )
     except typer.Exit:
         raise
     except Exception as exc:  # noqa: BLE001 - every other command has this net
-        typer.echo(f"Internal error: {type(exc).__name__}: {exc}", err=True)
-        raise typer.Exit(code=int(cli.CliExitCode.INTERNAL_ERROR)) from exc
+        cli._exit_with_cli_error(
+            f"{type(exc).__name__}: {exc}",
+            command="migrate",
+            code=cli.CliExitCode.INTERNAL_ERROR,
+        )
 
 
 __all__ = ["migrate"]

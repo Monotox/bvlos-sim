@@ -54,12 +54,18 @@ BatchStdoutRenderer = Callable[[list[BatchRunResult]], str]
 
 _BATCH_STDOUT_RENDERERS: dict[BatchOutputFormat, BatchStdoutRenderer] = {
     BatchOutputFormat.CSV: render_batch_csv,
+    BatchOutputFormat.SUMMARY: render_batch_table,
 }
 _BATCH_FILE_OUTPUT_FORMATS = frozenset(
     output_format
     for output_format in BatchOutputFormat
     if output_format != BatchOutputFormat.CSV
 )
+# The only two formats stdout can render: csv is the machine-readable run
+# table and summary is the human one. Every other format is a per-run artifact
+# that only exists inside --output-dir, so requesting one without a directory
+# leaves nowhere to put the result.
+_BATCH_STDOUT_FORMATS = frozenset({BatchOutputFormat.CSV, BatchOutputFormat.SUMMARY})
 
 
 def _mission_asset_paths(
@@ -199,6 +205,13 @@ def _render_batch_stdout(
     output_format: BatchOutputFormat,
     results: list[BatchRunResult],
 ) -> str:
+    """Render the stdout view of a batch run.
+
+    Only csv and summary name a stdout rendering. Every other format has
+    already been written per run into --output-dir (the command refuses to run
+    otherwise), so stdout falls back to the run table, which reports what was
+    written rather than repeating one run's artifact.
+    """
     renderer = _BATCH_STDOUT_RENDERERS.get(output_format, render_batch_table)
     return renderer(results)
 
@@ -297,7 +310,7 @@ def batch(
     format: BatchOutputFormat = typer.Option(
         BatchOutputFormat.SUMMARY,
         "--format",
-        help="Stdout format. Use csv for spreadsheet import. Use --output-dir with json/markdown/geojson/kml/checklist/profile to write per-run files.",
+        help="Result format. summary and csv render to stdout; json/markdown/geojson/kml/checklist/profile write one file per run and require --output-dir.",
     ),
     progress_format: cli.ProgressFormat = typer.Option(
         cli.ProgressFormat.NONE,
@@ -336,6 +349,17 @@ def batch(
 
     if validate_only:
         _run_batch_preflight(manifest=manifest, as_json=is_json_format(validate_format))
+
+    if output_dir is None and format not in _BATCH_STDOUT_FORMATS:
+        # Without this the run would render the summary table and exit with the
+        # mission verdict, so a caller asking for json saw a successful run and
+        # an unparseable stdout instead of an error.
+        cli._exit_with_cli_error(
+            f"--format {format} writes one file per run and requires --output-dir; "
+            "use --format summary or csv to render to stdout.",
+            command="batch",
+            code=cli.CliExitCode.INVALID_INPUT,
+        )
 
     try:
         if output_dir is not None and format not in _BATCH_FILE_OUTPUT_FORMATS:

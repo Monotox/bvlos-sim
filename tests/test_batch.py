@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 from dataclasses import replace
 
@@ -156,6 +157,72 @@ def test_batch_cli_invalid_manifest_exits_invalid_input(tmp_path: Path) -> None:
     bad_path.write_text("format_version: batch.v99\nruns: []\n", encoding="utf-8")
     result = _runner.invoke(app, ["batch", str(bad_path)])
     assert result.exit_code == int(CliExitCode.INVALID_INPUT)
+
+
+# ---------------------------------------------------------------------------
+# --format is a per-run artifact selector, not a stdout renderer
+# ---------------------------------------------------------------------------
+
+
+def _demo_manifest(tmp_path: Path) -> Path:
+    manifest_path = tmp_path / "batch.yaml"
+    manifest_path.write_text(
+        "\n".join(
+            [
+                "format_version: batch.v1",
+                "runs:",
+                "  - id: run1",
+                f"    mission: {REPO_ROOT / 'examples/missions/pipeline_demo_001.yaml'}",
+                f"    vehicle: {REPO_ROOT / 'examples/vehicles/quadplane_v1.yaml'}",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    return manifest_path
+
+
+@pytest.mark.parametrize(
+    "output_format",
+    ["json", "markdown", "geojson", "kml", "checklist", "profile"],
+)
+def test_batch_cli_file_only_format_requires_output_dir(
+    output_format: str, tmp_path: Path
+) -> None:
+    """These formats used to render the summary table and exit on the verdict.
+
+    A caller asking for json then saw a run that "worked" and stdout it could
+    not parse, so the failure surfaced as a parse error somewhere downstream.
+    """
+    result = _runner.invoke(
+        app,
+        ["batch", str(_demo_manifest(tmp_path)), "--format", output_format],
+    )
+
+    assert result.exit_code == int(CliExitCode.INVALID_INPUT)
+    payload = json.loads(result.stdout)
+    assert payload["command"] == "batch"
+    assert payload["status"] == "error"
+    assert "--output-dir" in payload["message"]
+    assert "─" not in result.stdout  # never the box-drawing summary table
+
+
+@pytest.mark.parametrize("output_format", ["summary", "csv"])
+def test_batch_cli_stdout_formats_need_no_output_dir(
+    output_format: str, tmp_path: Path
+) -> None:
+    result = _runner.invoke(
+        app,
+        [
+            "batch",
+            str(_demo_manifest(tmp_path)),
+            "--engineering-only",
+            "--format",
+            output_format,
+        ],
+    )
+
+    assert result.exit_code == int(CliExitCode.SUCCESS)
+    assert "run1" in result.stdout
 
 
 def test_batch_cli_output_dir_geojson_writes_geojson_files(tmp_path: Path) -> None:

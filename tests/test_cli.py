@@ -8,8 +8,13 @@ from typer.testing import CliRunner
 
 import bvlos_sim.adapters.cli_contract as cli_module
 from bvlos_sim.adapters.cli import CliExitCode, app
+from bvlos_sim.adapters.commands.estimate import _exit_code_for_result
 from bvlos_sim.adapters.envelope import RESULT_ENVELOPE_SCHEMA_VERSION
+from bvlos_sim.adapters.operational_readiness import evaluate_operational_readiness
 from bvlos_sim.adapters.version import tool_version
+from bvlos_sim.estimator.core.enums import NON_WAIVABLE_WARNING_CODES, WarningCode
+from bvlos_sim.estimator.core.results import EstimatorWarning, MissionEstimate
+from bvlos_sim.schemas import MissionPlan, VehicleProfile
 from tests.helpers import make_mission_payload, make_vehicle_payload
 
 runner = CliRunner()
@@ -791,6 +796,129 @@ def test_cli_output_write_failure_falls_back_to_stdout_internal_error(
     assert envelope["status"] == "error"
     assert envelope["diagnostics"][-1]["kind"] == "internal_error"
     assert envelope["diagnostics"][-1]["context"] == {"error_type": "OutputWriteError"}
+
+
+# ---------------------------------------------------------------------------
+# --engineering-only forgives missing evidence and nothing else
+# ---------------------------------------------------------------------------
+
+
+def _demo_estimate() -> MissionEstimate:
+    """A successful estimate with evidence gaps and only waivable warnings."""
+    mission = MissionPlan.model_validate(make_mission_payload())
+    vehicle = VehicleProfile.model_validate(make_vehicle_payload())
+    return cli_module.try_estimate_mission_distance_time(mission, vehicle)
+
+
+def test_engineering_only_forgives_missing_evidence() -> None:
+    result = _demo_estimate()
+    readiness = evaluate_operational_readiness(result)
+
+    assert readiness.missing_evidence and not readiness.is_go
+    assert _exit_code_for_result(result) == CliExitCode.INFEASIBLE
+    assert _exit_code_for_result(result, engineering_only=True) == CliExitCode.SUCCESS
+
+
+def test_engineering_only_does_not_forgive_a_failed_check() -> None:
+    """The flag covers evidence never gathered, not a check that ran and failed."""
+    result = _demo_estimate().model_copy(update={"totals_are_partial": True})
+
+    readiness = evaluate_operational_readiness(result)
+    assert "estimate_completeness" in readiness.failed_checks
+    assert _exit_code_for_result(result, engineering_only=True) == CliExitCode.INFEASIBLE
+
+
+@pytest.mark.parametrize("code", sorted(NON_WAIVABLE_WARNING_CODES))
+def test_engineering_only_does_not_forgive_a_non_waivable_warning(code: str) -> None:
+    """A mission file cannot waive these codes; neither can an analysis flag."""
+    base = _demo_estimate()
+    result = base.model_copy(
+        update={
+            "warnings": [
+                *base.warnings,
+                EstimatorWarning(code=WarningCode(code), message="limit exceeded"),
+            ]
+        }
+    )
+
+    assert _exit_code_for_result(result, engineering_only=True) == CliExitCode.INFEASIBLE
+
+
+def test_cli_engineering_only_exits_infeasible_on_max_wind_exceeded(
+    tmp_path: Path,
+) -> None:
+    """End to end: a NO-GO checklist used to be printed alongside exit 0."""
+    vehicle_payload = make_vehicle_payload()
+    vehicle_payload["performance"]["max_wind_mps"] = 1.0
+    mission_path = tmp_path / "mission.yaml"
+    vehicle_path = tmp_path / "vehicle.yaml"
+    _write_yaml(mission_path, make_mission_payload())
+    _write_yaml(vehicle_path, vehicle_payload)
+
+    result = runner.invoke(
+        app,
+        [
+            "estimate",
+            str(mission_path),
+            str(vehicle_path),
+            "--wind-layer",
+            "0:2:0",
+            "--format",
+            "checklist",
+            "--engineering-only",
+        ],
+    )
+
+    assert "MAX_WIND_EXCEEDED" in result.stdout
+    assert "Status: NO-GO" in result.stdout
+    assert result.exit_code == int(CliExitCode.INFEASIBLE)
+
+
+# ---------------------------------------------------------------------------
+# Error envelopes are as reproducible as successful ones
+# ---------------------------------------------------------------------------
+
+
+def _write_invalid_mission_pair(directory: Path) -> None:
+    payload = make_mission_payload()
+    del payload["vehicle_profile"]
+    _write_yaml(directory / "mission.yaml", payload)
+    _write_yaml(directory / "vehicle.yaml", make_vehicle_payload())
+
+
+def test_error_envelope_reports_the_path_as_given(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_invalid_mission_pair(tmp_path)
+    monkeypatch.chdir(tmp_path)
+
+    result = runner.invoke(app, ["estimate", "mission.yaml", "vehicle.yaml"])
+
+    assert result.exit_code == int(CliExitCode.INVALID_INPUT)
+    context = json.loads(result.stdout)["diagnostics"][0]["context"]
+    assert context["path"] == "mission.yaml"
+
+
+def test_error_envelope_is_identical_from_two_checkouts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Identical inputs, different checkout directories, one canonical digest.
+
+    The diagnostic embeds the input path, so resolving it to an absolute path
+    made the same failure hash differently on every CI worker.
+    """
+    outputs = []
+    for name in ("checkout-a", "some/deeper/checkout-b"):
+        checkout = tmp_path / name
+        checkout.mkdir(parents=True)
+        _write_invalid_mission_pair(checkout)
+        monkeypatch.chdir(checkout)
+        outputs.append(runner.invoke(app, ["estimate", "mission.yaml", "vehicle.yaml"]))
+
+    assert [result.exit_code for result in outputs] == [
+        int(CliExitCode.INVALID_INPUT)
+    ] * 2
+    assert outputs[0].stdout == outputs[1].stdout
 
 
 # ---------------------------------------------------------------------------
