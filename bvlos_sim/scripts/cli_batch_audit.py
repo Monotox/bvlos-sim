@@ -434,7 +434,10 @@ def _build_cases(root: Path) -> list[Case]:
     )
 
     low_energy_vehicle = _payload_copy(_vehicle_payload())
-    low_energy_vehicle["energy"]["battery_capacity_wh"] = 55.0
+    # Sized to land in the reserve branch rather than exhausting the pack: the
+    # mission must fit (total < capacity) yet finish under the 25 % floor, so
+    # total < capacity < total / (1 - 0.25).
+    low_energy_vehicle["energy"]["battery_capacity_wh"] = 65.0
     low_energy_vehicle_path = _write_yaml(
         root / "vehicle-low-energy.yaml", low_energy_vehicle
     )
@@ -754,7 +757,10 @@ def _build_cases(root: Path) -> list[Case]:
                 "--output",
                 str(output_dir),
             ],
-            INTERNAL_ERROR,
+            # An unusable --output destination is a bad argument, not a crash.
+            # It used to report INTERNAL_ERROR, which told a runner the
+            # estimator had broken when the operator had typo'd a path.
+            INVALID_INPUT,
             _estimate_case_status("error"),
         ),
         Case(

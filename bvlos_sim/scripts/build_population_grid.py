@@ -32,6 +32,8 @@ from pathlib import Path
 
 import yaml
 
+from bvlos_sim.estimator.environment.population import grid_cell_extent_m
+
 
 def _fail(message: str) -> None:
     print(f"Error: {message}", file=sys.stderr)
@@ -168,15 +170,29 @@ def main() -> None:
     else:
         _fail(f"unsupported input format {suffix!r}; expected .asc or .csv")
 
-    rows = round((args.lat_max - args.lat_min) / args.step_deg)
-    cols = round((args.lon_max - args.lon_min) / args.step_deg)
-    if rows < 1 or cols < 1:
-        _fail("requested grid has no cells; widen the bounds or shrink --step-deg")
+    # GridPopulationProvider reads origin_lat/origin_lon as the position of node
+    # [0][0] and spans step * (count - 1), so the emitted grid is a lattice of
+    # nodes at lat_min + i * step, not a stack of bins starting at lat_min.
+    # Binning by the floor of the offset used to write bin *edges* under a
+    # header the loader reads as node positions, which silently shifted the
+    # grid half a cell and left the top half of the requested span uncovered.
+    rows = round((args.lat_max - args.lat_min) / args.step_deg) + 1
+    cols = round((args.lon_max - args.lon_min) / args.step_deg) + 1
+    if rows < 2 or cols < 2:
+        _fail(
+            "requested grid has fewer than two nodes per axis; widen the "
+            "bounds or shrink --step-deg"
+        )
 
     maxima: list[list[float | None]] = [[None] * cols for _ in range(rows)]
     for lat, lon, value in samples:
-        row = int((lat - args.lat_min) / args.step_deg)
-        col = int((lon - args.lon_min) / args.step_deg)
+        # Each node carries the conservative maximum of the step-wide cell
+        # centred on it, so a source sample belongs to its nearest node. Every
+        # point of a loader cell is then within half a step of one of that
+        # cell's four corner nodes on both axes, which is exactly the
+        # neighbourhood those nodes' maxima cover.
+        row = round((lat - args.lat_min) / args.step_deg)
+        col = round((lon - args.lon_min) / args.step_deg)
         if not (0 <= row < rows and 0 <= col < cols):
             continue
         density = _validate_density(value, lat, lon)
@@ -187,17 +203,21 @@ def main() -> None:
     for row_index, row_values in enumerate(maxima):
         for col_index, cell in enumerate(row_values):
             if cell is None:
-                cell_lat = args.lat_min + (row_index + 0.5) * args.step_deg
-                cell_lon = args.lon_min + (col_index + 0.5) * args.step_deg
+                node_lat = args.lat_min + row_index * args.step_deg
+                node_lon = args.lon_min + col_index * args.step_deg
                 _fail(
                     "no source coverage for output cell centred at "
-                    f"lat={cell_lat:.6f}, lon={cell_lon:.6f}; population "
+                    f"lat={node_lat:.6f}, lon={node_lon:.6f}; population "
                     "evidence must not contain unassessed cells"
                 )
 
+    # Derived through the same helper the loader cross-checks against, so the
+    # emitted metadata cannot drift from what load_population_grid accepts.
     centre_lat = (args.lat_min + args.lat_max) / 2.0
-    effective_resolution_m = args.step_deg * 111_320.0 * max(
-        math.cos(math.radians(centre_lat)), 0.1
+    _, effective_resolution_m = grid_cell_extent_m(
+        centre_lat=centre_lat,
+        step_lat_deg=args.step_deg,
+        step_lon_deg=args.step_deg,
     )
 
     document = {
