@@ -41,7 +41,6 @@ def test_no_mitigations_leaves_intrinsic_grc_unchanged() -> None:
         5,
         GroundRiskMitigations(),
         sora_version="2.5",
-        controlled_ground_floor=1,
     )
     assert explicit_none.final_grc == 5
     assert explicit_none.credits == []
@@ -66,7 +65,6 @@ def test_every_applied_ground_mitigation_is_rejected_until_criteria_evaluation(
         6,
         mitigations,
         sora_version="2.5",
-        controlled_ground_floor=1,
     )
 
     assert result.final_grc == 6
@@ -98,7 +96,6 @@ def test_multiple_applied_ground_mitigations_earn_no_credit() -> None:
         6,
         mitigations,
         sora_version="2.5",
-        controlled_ground_floor=1,
     )
 
     assert result.final_grc == 6
@@ -221,7 +218,6 @@ def test_m2_free_text_evidence_cannot_bypass_criteria_evaluator() -> None:
         5,
         mitigations,
         sora_version="2.5",
-        controlled_ground_floor=1,
     )
 
     assert result.final_grc == 5

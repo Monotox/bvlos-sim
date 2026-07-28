@@ -2,6 +2,9 @@ import pytest
 from pydantic import ValidationError
 
 from bvlos_sim.estimator.execution.containment import (
+    _TABLE_COLUMNS,
+    _TABLE_REQUIREMENTS,
+    _assembly_is_covered,
     adjacent_area_outer_limit_m,
     derive_containment_requirement,
 )
@@ -262,3 +265,102 @@ def test_adjacent_area_coverage_boundary(
     assert requirement.method == expected_method
     covered = expected_method is ContainmentMethod.GRB_COVERS_ADJACENT_AREA
     assert requirement.adjacent_area_assessment_required is not covered
+
+
+def test_population_limit_is_the_loosest_column_earning_the_same_robustness() -> None:
+    """Right-to-left column scanning over-committed the operator.
+
+    SORA 2.5 §4.8.4 (p.52) makes the population limit an operator commitment
+    that "ha[s] to be adhered to when planning the operational volume", and the
+    spec's own worked example -- SAIL III, 2.5 m UA at 30 m/s, sheltering
+    applicable, assessed average density between 1k and 4k people/km^2 --
+    documents "should not exceed 50,000 people/km^2". Scanning right to left
+    filed below_5000_ppl_km2 instead: the same low containment requirement, but
+    bound to the tightest limit the assessed density happened to clear, with no
+    margin.
+    """
+
+    requirement = derive_containment_requirement(
+        aircraft_mass_kg=12.0,
+        characteristic_dimension_m=2.5,
+        max_speed_mps=30.0,
+        sail=Sail.III,
+        footprint=_footprint(),
+        evidence=_evidence(density=4_000.0, sheltering=True),
+    )
+
+    assert requirement.selected_table == 9
+    assert requirement.required_robustness is ContainmentRobustness.LOW
+    assert (
+        requirement.population_density_operational_limit
+        is PopulationDensityOperationalLimit.BELOW_50000
+    )
+    assert (
+        requirement.outdoor_assembly_operational_limit
+        is OutdoorAssemblyOperationalLimit.BELOW_40000
+    )
+
+
+def test_a_tighter_limit_is_still_filed_when_it_is_the_one_that_earns_the_credit() -> (
+    None
+):
+    """Loosening must stop where the robustness requirement would rise.
+
+    At SAIL I the same table demands medium containment at the <50,000 column
+    and low only at <5,000, so the tighter limit is the one that has to be
+    filed.
+    """
+
+    requirement = derive_containment_requirement(
+        aircraft_mass_kg=12.0,
+        characteristic_dimension_m=2.5,
+        max_speed_mps=30.0,
+        sail=Sail.I,
+        footprint=_footprint(),
+        evidence=_evidence(density=4_000.0, sheltering=True),
+    )
+
+    assert requirement.selected_table == 9
+    assert requirement.required_robustness is ContainmentRobustness.LOW
+    assert (
+        requirement.population_density_operational_limit
+        is PopulationDensityOperationalLimit.BELOW_5000
+    )
+
+
+def test_loosening_the_column_never_lowers_the_required_robustness() -> None:
+    """The selection may only change which limit is filed, never the burden."""
+
+    for sail in Sail:
+        for density in (12.0, 400.0, 4_000.0, 40_000.0):
+            evidence = _evidence(density=density, sheltering=True)
+            requirement = derive_containment_requirement(
+                aircraft_mass_kg=12.0,
+                characteristic_dimension_m=2.5,
+                max_speed_mps=30.0,
+                sail=sail,
+                footprint=_footprint(),
+                evidence=evidence,
+            )
+            tightest = _select_column_right_to_left(
+                requirement.selected_table, evidence
+            )
+            assert requirement.required_robustness is _TABLE_REQUIREMENTS[
+                requirement.selected_table
+            ][sail][tightest]
+
+
+def _select_column_right_to_left(table: int, evidence) -> int:
+    """The pre-fix selection, kept here only to compare robustness against it."""
+
+    for index in range(len(_TABLE_COLUMNS[table]) - 1, -1, -1):
+        column = _TABLE_COLUMNS[table][index]
+        if (
+            column.population_upper_exclusive is None
+            or evidence.average_population_density_ppl_km2
+            < column.population_upper_exclusive
+        ) and _assembly_is_covered(
+            evidence.largest_outdoor_assembly, column.assembly_limit
+        ):
+            return index
+    raise AssertionError("unreachable")

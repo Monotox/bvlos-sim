@@ -1,6 +1,7 @@
 """Tests for terrain-referenced altitude resolution."""
 
 import pytest
+from pyproj import Geod
 
 from bvlos_sim.estimator import (
     ConstantElevationProvider,
@@ -75,6 +76,104 @@ def test_grid_terrain_provider_id() -> None:
         elevations_m=[[10.0, 10.0], [10.0, 10.0]],
     )
     assert terrain_provider_id(provider) == "uniform_grid"
+
+
+def test_grid_terrain_corridor_extreme_includes_low_ground_beside_route() -> None:
+    elevations = [[100.0] * 9 for _ in range(9)]
+    elevations[4][5] = 10.0
+    provider = GridTerrainProvider(
+        origin_lat=51.998,
+        origin_lon=3.998,
+        step_lat_deg=0.001,
+        step_lon_deg=0.001,
+        elevations_m=elevations,
+    )
+    geod = Geod(ellps="WGS84")
+
+    centerline_minimum = provider.conservative_min_elevation_along_segment(
+        52.001,
+        4.002,
+        52.003,
+        4.002,
+        geod=geod,
+    )
+    corridor_minimum = provider.conservative_min_elevation_along_segment(
+        52.001,
+        4.002,
+        52.003,
+        4.002,
+        geod=geod,
+        corridor_half_width_m=100.0,
+    )
+
+    assert centerline_minimum == pytest.approx(100.0)
+    assert corridor_minimum == pytest.approx(10.0)
+
+
+def test_grid_terrain_corridor_fails_when_lateral_coverage_is_missing() -> None:
+    provider = GridTerrainProvider(
+        origin_lat=52.0,
+        origin_lon=4.0,
+        step_lat_deg=0.001,
+        step_lon_deg=0.001,
+        elevations_m=[[10.0] * 5 for _ in range(5)],
+    )
+    geod = Geod(ellps="WGS84")
+
+    assert (
+        provider.conservative_min_elevation_along_segment(
+            52.001,
+            4.0001,
+            52.003,
+            4.0001,
+            geod=geod,
+        )
+        == pytest.approx(10.0)
+    )
+    assert (
+        provider.conservative_min_elevation_along_segment(
+            52.001,
+            4.0001,
+            52.003,
+            4.0001,
+            geod=geod,
+            corridor_half_width_m=50.0,
+        )
+        is None
+    )
+
+
+def test_grid_terrain_corridor_bounds_enclose_a_high_latitude_geodesic_circle() -> (
+    None
+):
+    provider = GridTerrainProvider(
+        origin_lat=84.0,
+        origin_lon=19.0,
+        step_lat_deg=0.5,
+        step_lon_deg=1.0,
+        elevations_m=[[10.0, 10.0], [10.0, 10.0]],
+    )
+    geod = Geod(ellps="WGS84")
+
+    bounds = provider._corridor_bounds(  # noqa: SLF001 - pins safety geometry
+        85.0,
+        20.0,
+        85.0,
+        20.0,
+        geod=geod,
+        corridor_half_width_m=20_000.0,
+    )
+
+    assert bounds is not None
+    lat_min, lat_max, lon_min, lon_max = bounds
+    perimeter = [
+        geod.fwd(20.0, 85.0, azimuth, 20_000.0)[:2]
+        for azimuth in range(360)
+    ]
+    assert min(lat for _, lat in perimeter) >= lat_min
+    assert max(lat for _, lat in perimeter) <= lat_max
+    assert min(lon for lon, _ in perimeter) >= lon_min
+    assert max(lon for lon, _ in perimeter) <= lon_max
 
 
 # --- terrain altitude resolution via estimator ---

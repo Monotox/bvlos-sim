@@ -4,6 +4,12 @@ The initial ARC follows the generalised Airspace Encounter Class table.  This
 module deliberately does not turn a mitigation declaration into an ARC credit:
 strategic reductions require local encounter-rate evidence, while tactical
 mitigations satisfy the TMPR derived from the residual ARC without lowering it.
+
+The three inputs that pick the AEC row -- ``airspace_class``,
+``aerodrome_environment`` and ``over_urban_area`` -- are operator declarations.
+Ground-population density is not evidence of aircraft encounter probability in
+an urban air volume, so it cannot verify ``over_urban_area``. The report states
+that boundary rather than borrowing a threshold from the ground-risk table.
 """
 
 from dataclasses import dataclass
@@ -58,8 +64,15 @@ def _is_controlled(airspace_class: IcaoAirspaceClass) -> bool:
     return airspace_class in _CONTROLLED_CLASSES
 
 
-def initial_air_risk_class(airspace: Airspace) -> tuple[AirRiskClass, str]:
-    """Assign the SORA 2.5 initial ARC from the generalised AEC table."""
+def initial_air_risk_class(
+    airspace: Airspace,
+) -> tuple[AirRiskClass, str]:
+    """Assign the SORA 2.5 initial ARC from the generalised AEC table.
+
+    Airspace urbanity remains operator evidence. SORA's urban-air-volume term
+    concerns aircraft encounter probability above a town or city; the ground
+    population bands used for iGRC do not establish that condition.
+    """
 
     if airspace.atypical_or_segregated:
         raise ValueError(
@@ -111,7 +124,9 @@ def initial_air_risk_class(airspace: Airspace) -> tuple[AirRiskClass, str]:
         )
     return (
         AirRiskClass.B,
-        "at or below 500 ft AGL in uncontrolled airspace over a rural area",
+        "at or below 500 ft AGL in uncontrolled airspace over a rural area "
+        "(operator-declared; ground-population density does not verify airspace "
+        "urbanity)",
     )
 
 

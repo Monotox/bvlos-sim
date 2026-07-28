@@ -12,7 +12,7 @@ from bvlos_sim.adapters.version import tool_version
 from bvlos_sim.schemas.sora import SORA_ASSESSMENT_SCHEMA_VERSION, SoraAssessment
 
 SORA_ENVELOPE_SCHEMA_VERSION = "sora-envelope.v3"
-VEHICLE_SCHEMA_VERSION = "vehicle.v5"
+VEHICLE_SCHEMA_VERSION = "vehicle.v6"
 
 
 class SoraProvenance(BaseModel):
@@ -29,7 +29,7 @@ class SoraResultEnvelope(BaseModel):
     tool_version: str
     sora_schema_version: Literal["sora-assessment.v3"]
     mission_schema_version: Literal["mission.v7"]
-    vehicle_schema_version: Literal["vehicle.v5"]
+    vehicle_schema_version: Literal["vehicle.v6"]
     determinism_metadata: DeterminismMetadata
     provenance: SoraProvenance
     result: SoraAssessment
@@ -46,6 +46,7 @@ def build_sora_envelope(
     vehicle_document: InputDocument,
     population_document: InputDocument | None = None,
     terrain_document: InputDocument | None = None,
+    geofence_document: InputDocument | None = None,
 ) -> SoraResultEnvelope:
     """Construct the canonical SORA assessment envelope."""
     inputs = {
@@ -58,6 +59,12 @@ def build_sora_envelope(
     # reproducible without naming the elevation data it was proven against.
     if terrain_document is not None:
         inputs["terrain"] = _provenance_input(terrain_document)
+    # Scoped class labels can refute the declared worst case only when they
+    # imply a higher ARC inside the operational/contingency corridor. Preserve
+    # the exact source digest even though the keep-out-only evidence is not a
+    # complete or current airspace classification.
+    if geofence_document is not None:
+        inputs["geofences"] = _provenance_input(geofence_document)
 
     return SoraResultEnvelope(
         schema_version=SORA_ENVELOPE_SCHEMA_VERSION,

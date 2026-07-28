@@ -11,7 +11,22 @@ from bvlos_sim.adapters.io import (
     InputLoadStage,
     read_and_parse_document,
 )
-from bvlos_sim.estimator.environment.population import GridPopulationProvider, PopulationEvidence
+from bvlos_sim.estimator.environment.population import (
+    GridPopulationProvider,
+    PopulationEvidence,
+    grid_cell_extent_m,
+)
+
+# How far a declared resolution may sit outside the grid's own cell extents
+# before the declaration is treated as describing a different grid. The two
+# extents already bracket the honest answers (a cell is 1113 m x 685 m at
+# latitude 52, and either number is a fair statement of it), so the tolerance
+# only has to absorb rounding in a hand-written value.
+_RESOLUTION_TOLERANCE = 0.1
+# A cell can be no finer than the raster it was aggregated from, so a native
+# resolution far coarser than the emitted cell claims detail the source never
+# had. The factor of two absorbs the latitude dependence of a lat/lon cell.
+_MAX_NATIVE_TO_CELL_RATIO = 2.0
 
 
 class PopulationGridLoadError(InputLoadError):
@@ -39,19 +54,29 @@ def _build_provider(
     document: InputDocument,
 ) -> GridPopulationProvider:
     try:
-        evidence = _population_evidence(payload)
+        origin_lat = _finite_number(payload["origin_lat"], "origin_lat")
+        step_lat_deg = _finite_number(payload["step_lat_deg"], "step_lat_deg")
+        step_lon_deg = _finite_number(payload["step_lon_deg"], "step_lon_deg")
+        density = [
+            [
+                _finite_number(value, f"density_ppl_km2[{row_index}][{col_index}]")
+                for col_index, value in enumerate(row)
+            ]
+            for row_index, row in enumerate(payload["density_ppl_km2"])
+        ]
+        evidence = _population_evidence(
+            payload,
+            origin_lat=origin_lat,
+            step_lat_deg=step_lat_deg,
+            step_lon_deg=step_lon_deg,
+            rows=len(density),
+        )
         return GridPopulationProvider(
-            origin_lat=_finite_number(payload["origin_lat"], "origin_lat"),
+            origin_lat=origin_lat,
             origin_lon=_finite_number(payload["origin_lon"], "origin_lon"),
-            step_lat_deg=_finite_number(payload["step_lat_deg"], "step_lat_deg"),
-            step_lon_deg=_finite_number(payload["step_lon_deg"], "step_lon_deg"),
-            density_ppl_km2=[
-                [
-                    _finite_number(value, f"density_ppl_km2[{row_index}][{col_index}]")
-                    for col_index, value in enumerate(row)
-                ]
-                for row_index, row in enumerate(payload["density_ppl_km2"])
-            ],
+            step_lat_deg=step_lat_deg,
+            step_lon_deg=step_lon_deg,
+            density_ppl_km2=density,
             sora_evidence=evidence,
         )
     except (KeyError, TypeError, ValueError) as exc:
@@ -94,7 +119,66 @@ def _datetime(value: object, field: str) -> datetime:
     return instant
 
 
-def _population_evidence(payload: dict[str, Any]) -> PopulationEvidence | None:
+def _validate_declared_resolutions(
+    *,
+    native_resolution_m: float,
+    effective_resolution_m: float,
+    origin_lat: float,
+    step_lat_deg: float,
+    step_lon_deg: float,
+    rows: int,
+) -> None:
+    """Check the declared resolutions against the grid's own cell size.
+
+    Both fields used to be accepted on the operator's word and validated only
+    as positive, so a grid of 0.01 degree cells could be filed as "100 m"
+    evidence and the report's Provenance block would repeat that figure to the
+    authority. The grid states its own step, so the effective resolution is a
+    derivable fact, not a declaration.
+
+    SORA 2.5 Main Body p.37 Table 4 makes the grid size a stated property of
+    the map the authority designates ("the map should be smoothed to the
+    suggested optimal grid size"), so the number that reaches the authority has
+    to be the size of the grid actually used.
+    """
+
+    if rows < 2:
+        return
+    centre_lat = origin_lat + step_lat_deg * (rows - 1) / 2.0
+    north_south_m, east_west_m = grid_cell_extent_m(
+        centre_lat=centre_lat,
+        step_lat_deg=step_lat_deg,
+        step_lon_deg=step_lon_deg,
+    )
+    lower_m = min(north_south_m, east_west_m) * (1.0 - _RESOLUTION_TOLERANCE)
+    upper_m = max(north_south_m, east_west_m) * (1.0 + _RESOLUTION_TOLERANCE)
+    if not lower_m <= effective_resolution_m <= upper_m:
+        raise ValueError(
+            "metadata.effective_resolution_m "
+            f"({effective_resolution_m:.1f} m) does not describe this grid, "
+            f"whose cells are {north_south_m:.1f} m north-south by "
+            f"{east_west_m:.1f} m east-west at latitude {centre_lat:.4f}; "
+            "declare the resolution of the grid being filed"
+        )
+    if native_resolution_m > max(north_south_m, east_west_m) * (
+        _MAX_NATIVE_TO_CELL_RATIO
+    ):
+        raise ValueError(
+            "metadata.native_resolution_m "
+            f"({native_resolution_m:.1f} m) is coarser than the "
+            f"{max(north_south_m, east_west_m):.1f} m cells it is aggregated "
+            "into; per-cell maxima cannot resolve detail the source lacks"
+        )
+
+
+def _population_evidence(
+    payload: dict[str, Any],
+    *,
+    origin_lat: float,
+    step_lat_deg: float,
+    step_lon_deg: float,
+    rows: int,
+) -> PopulationEvidence | None:
     schema_version = payload.get("schema_version")
     if schema_version is None:
         return None
@@ -130,6 +214,14 @@ def _population_evidence(payload: dict[str, Any]) -> PopulationEvidence | None:
     )
     if native_resolution_m <= 0.0 or effective_resolution_m <= 0.0:
         raise ValueError("population evidence resolutions must be positive")
+    _validate_declared_resolutions(
+        native_resolution_m=native_resolution_m,
+        effective_resolution_m=effective_resolution_m,
+        origin_lat=origin_lat,
+        step_lat_deg=step_lat_deg,
+        step_lon_deg=step_lon_deg,
+        rows=rows,
+    )
     return PopulationEvidence(
         source=_nonblank_string(metadata.get("source"), "metadata.source"),
         population_year=year,

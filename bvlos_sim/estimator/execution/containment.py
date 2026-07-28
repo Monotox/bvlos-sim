@@ -93,6 +93,16 @@ _L = ContainmentRobustness.LOW
 _M = ContainmentRobustness.MEDIUM
 _H = ContainmentRobustness.HIGH
 _OOS = ContainmentRobustness.OUT_OF_SCOPE
+# Ordering of what each requirement costs the operator, used to choose between
+# columns that demand the same robustness. "Out of scope" is not a robustness
+# level at all, so it ranks below everything a specific-category operation can
+# satisfy.
+_ROBUSTNESS_BURDEN: dict[ContainmentRobustness, int] = {
+    _L: 0,
+    _M: 1,
+    _H: 2,
+    _OOS: 3,
+}
 
 _TABLE_REQUIREMENTS: dict[int, dict[Sail, tuple[ContainmentRobustness, ...]]] = {
     8: {
@@ -199,23 +209,62 @@ def _assembly_is_covered(
     return actual == OutdoorAssemblyCategory.BELOW_40000
 
 
+def _column_covers(
+    column: _OperationalColumn,
+    evidence: AdjacentAreaContainmentEvidence,
+) -> bool:
+    density_covered = (
+        column.population_upper_exclusive is None
+        or evidence.average_population_density_ppl_km2
+        < column.population_upper_exclusive
+    )
+    return density_covered and _assembly_is_covered(
+        evidence.largest_outdoor_assembly, column.assembly_limit
+    )
+
+
 def _select_column(
     *,
     table: int,
+    sail: Sail,
     evidence: AdjacentAreaContainmentEvidence,
 ) -> tuple[int, _OperationalColumn]:
-    for index in range(len(_TABLE_COLUMNS[table]) - 1, -1, -1):
-        column = _TABLE_COLUMNS[table][index]
-        density_covered = (
-            column.population_upper_exclusive is None
-            or evidence.average_population_density_ppl_km2
-            < column.population_upper_exclusive
+    """Pick the loosest operational limit that still earns the lowest robustness.
+
+    Tables 8-13 get stricter left to right, so the right-most covered column
+    always carries the least demanding robustness -- but often several columns
+    share it. Scanning right to left and stopping at the first covered column
+    bound the operator to the tightest population limit their assessed density
+    happened to satisfy, with no margin and no reduction in what they owe.
+
+    SORA 2.5 §4.8.4 (p.52) makes that limit an operator commitment, not a
+    derived value: "The operator defined operational limitations have to be
+    adhered to when planning the operational volume for a flight operation."
+    Its own worked example -- SAIL III, 2.5 m UA, sheltering, assessed average
+    density between 1k and 4k people/km^2 -- documents "should not exceed
+    50,000 people/km^2", which is the left-most column still yielding low
+    containment, not the <5,000 column the assessed density also satisfies.
+    """
+
+    columns = _TABLE_COLUMNS[table]
+    requirements = _TABLE_REQUIREMENTS[table][sail]
+    covered = [
+        index
+        for index, column in enumerate(columns)
+        if _column_covers(column, evidence)
+    ]
+    if not covered:
+        raise AssertionError(
+            "the no-upper-limit containment column must cover all inputs"
         )
-        if density_covered and _assembly_is_covered(
-            evidence.largest_outdoor_assembly, column.assembly_limit
-        ):
-            return index, column
-    raise AssertionError("the no-upper-limit containment column must cover all inputs")
+    best_index = min(covered, key=lambda index: _ROBUSTNESS_BURDEN[requirements[index]])
+    least_burden = _ROBUSTNESS_BURDEN[requirements[best_index]]
+    selected = next(
+        index
+        for index in covered
+        if _ROBUSTNESS_BURDEN[requirements[index]] == least_burden
+    )
+    return selected, columns[selected]
 
 
 def _unassessed_requirement(
@@ -320,7 +369,7 @@ def derive_containment_requirement(
             within_specific_category_method_scope=False,
         )
 
-    column_index, column = _select_column(table=table, evidence=evidence)
+    column_index, column = _select_column(table=table, sail=sail, evidence=evidence)
     robustness = _TABLE_REQUIREMENTS[table][sail][column_index]
     revalidation_reference = evidence.ground_risk_buffer_revalidation_reference
     if robustness in {_M, _H} and revalidation_reference is None:

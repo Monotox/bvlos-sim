@@ -215,3 +215,35 @@ def test_controlled_tmz_must_be_declared_aerodrome_environment() -> None:
         )
     )
     assert arc == AirRiskClass.D
+
+
+def test_ground_population_is_not_used_as_airspace_urbanity_evidence() -> None:
+    """The iGRC population bands do not measure aircraft encounter probability."""
+
+    rural_arc, rationale = initial_air_risk_class(
+        _airspace(over_urban_area=False)
+    )
+    urban_arc, _ = initial_air_risk_class(_airspace(over_urban_area=True))
+
+    assert rural_arc is AirRiskClass.B
+    assert urban_arc is AirRiskClass.C
+    assert "operator-declared" in rationale
+    assert "does not verify airspace urbanity" in rationale
+
+
+def test_airspace_class_and_aerodrome_remain_unverified_declarations() -> None:
+    """Nothing here can check these two, and the report has to say so.
+
+    Static geofence labels are checked separately as incomplete, refutation-only
+    evidence. This pure AEC mapping must not imply that class or aerodrome state
+    was independently verified.
+    """
+
+    arc, _ = initial_air_risk_class(_airspace(**{"class": "G"}))
+    assert arc is AirRiskClass.B
+
+    aerodrome, rationale = initial_air_risk_class(
+        _airspace(aerodrome_environment=True)
+    )
+    assert aerodrome is AirRiskClass.C
+    assert "airport/heliport environment" in rationale

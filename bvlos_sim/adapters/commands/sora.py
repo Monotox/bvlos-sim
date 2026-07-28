@@ -156,6 +156,7 @@ def sora(
                 mission_assets.population_provider, "sora_evidence", None
             ),
             terrain_provider=mission_assets.terrain_provider,
+            geofences=mission_assets.geofences,
         )
         envelope = build_sora_envelope(
             result=assessment,
@@ -163,6 +164,7 @@ def sora(
             vehicle_document=vehicle_document,
             population_document=mission_assets.population_document,
             terrain_document=mission_assets.terrain_document,
+            geofence_document=mission_assets.geofence_document,
         )
         if format == cli.SoraOutputFormat.JSON:
             rendered = render_sora_envelope_json(envelope)

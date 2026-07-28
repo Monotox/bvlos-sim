@@ -228,7 +228,7 @@ def _active_zones_for_leg(
     return [
         zone
         for zone in zones
-        if _zone_active_for_leg(
+        if zone_active_for_interval(
             zone.zone,
             departure_time=departure_time,
             elapsed_start_s=elapsed_start_s,
@@ -237,13 +237,20 @@ def _active_zones_for_leg(
     ]
 
 
-def _zone_active_for_leg(
+def zone_active_for_interval(
     zone: GeofenceZone,
     *,
     departure_time: datetime | None,
     elapsed_start_s: float,
     elapsed_end_s: float,
 ) -> bool:
+    """Return whether a zone is active during a modeled mission interval.
+
+    SORA airspace-class evidence uses the same activation semantics as the
+    route-conflict evaluator. Keeping this public seam avoids a second, subtly
+    different implementation of recurrence and missing-departure handling.
+    """
+
     if not _zone_has_time_window(zone):
         return True
     if departure_time is None:
@@ -349,6 +356,7 @@ def _leg_geometries(
             legs,
             geod=context.geod,
             max_segment_length_m=context.resolved_options.max_segment_length_m,
+            loiter_orbit_radius_m=context.vehicle.performance.turn_radius_m,
         )
     except SpatialSamplingError as error:
         return None, _sampling_failure(error)
@@ -500,8 +508,20 @@ def _leg_altitude_band(leg: LegEstimate) -> tuple[float, float]:
 
 def _zone_overlaps_leg_altitude(zone: GeofenceZone, leg: LegEstimate) -> bool:
     leg_low, leg_high = _leg_altitude_band(leg)
-    return (zone.floor_m is None or leg_high >= zone.floor_m) and (
-        zone.ceiling_m is None or leg_low <= zone.ceiling_m
+    return zone_overlaps_altitude_band(zone, low_m=leg_low, high_m=leg_high)
+
+
+def zone_overlaps_altitude_band(
+    zone: GeofenceZone,
+    *,
+    low_m: float,
+    high_m: float,
+) -> bool:
+    """Return whether a zone overlaps an inclusive AMSL altitude band."""
+
+    low_m, high_m = sorted((low_m, high_m))
+    return (zone.floor_m is None or high_m >= zone.floor_m) and (
+        zone.ceiling_m is None or low_m <= zone.ceiling_m
     )
 
 
