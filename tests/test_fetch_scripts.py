@@ -625,6 +625,11 @@ def test_overpass_query_asks_for_the_classes_needing_a_clearance(
         return _Response()
 
     monkeypatch.setattr(_overpass, "post_with_retry", _post_with_retry)
+    # The module guards on its own `requests` import, which the scripts extra
+    # supplies and the default CI job does not install. Every other test here
+    # patches it for the same reason; without this the test fails on the guard
+    # rather than exercising the query.
+    monkeypatch.setattr(fetch_geofences, "requests", object())
 
     fetch_geofences._overpass_elements(46.9, 47.2, 8.1, 8.4)
 

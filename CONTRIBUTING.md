@@ -11,7 +11,7 @@ Before every pull request, run and report:
 
 ```bash
 uv run ruff check .
-uv run --with mypy --with types-PyYAML mypy bvlos_sim
+uv run --locked mypy bvlos_sim
 uv run pytest
 uv run python bvlos_sim/scripts/cli_batch_audit.py   # exercises the CLI end to end
 ```

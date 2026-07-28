@@ -89,8 +89,10 @@ sitl = [
 
 [dependency-groups]
 dev = [
+    "mypy>=1.18.2",
     "pytest>=9.1.1",
     "ruff>=0.16.0",
+    "types-PyYAML>=6.0.12",
 ]
 sitl = [
     "pymavlink==2.4.49",
@@ -126,8 +128,10 @@ select = ["E4", "E7", "E9", "F"]
 [tool.mypy]
 python_version = "3.12"
 files = ["bvlos_sim"]
-# Run with: uv run --with mypy --with types-PyYAML mypy bvlos_sim
-# CI runs exactly that; it must exit 0.
+# Run with: uv run --locked mypy bvlos_sim
+# CI runs exactly that; it must exit 0. mypy and its stubs live in the dev
+# group so the lockfile pins them: an unpinned tool turns an unrelated
+# upstream release into a red build on a day nobody touched the code.
 #
 # The gate is a ratchet: everything is checked by default and the list below
 # is the set still carrying findings. Entries come off it as they are fixed;
@@ -201,6 +205,7 @@ module = [
     "pyulog.*",
     "srtm.*",
     "shapely.*",
+    "requests.*",
 ]
 ignore_missing_imports = true
 
