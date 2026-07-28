@@ -39,6 +39,13 @@ def _parse_mapping(path: Path) -> tuple[dict[str, object], str, str]:
         parsed = json.loads(original) if suffix == ".json" else yaml.safe_load(original)
     except (json.JSONDecodeError, yaml.YAMLError) as exc:
         raise ValueError(f"Unable to parse migration input: {path}") from exc
+    except RecursionError as exc:
+        # Legacy files come from wherever the operator kept them, so the same
+        # depth failure the loaders report as bad input is reported that way
+        # here too rather than as an internal error.
+        raise ValueError(
+            f"Unable to parse migration input: {path}: nesting is too deep"
+        ) from exc
     if not isinstance(parsed, dict):
         raise ValueError("Migration input must contain a mapping/object at the root")
     return parsed, original, "json" if suffix == ".json" else "yaml"

@@ -29,6 +29,8 @@ from bvlos_sim.schemas.sora import GroundRiskFootprint
 from bvlos_sim.schemas.vehicle import VehicleProfile
 from tests.helpers import make_mission_payload, make_vehicle_payload
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
 
 @pytest.mark.parametrize(
     ("section", "field", "invalid"),
@@ -338,3 +340,40 @@ def test_the_geojson_nesting_guard_leaves_real_assets_alone() -> None:
 
     assert zones
     assert document.format == "geojson"
+
+
+@pytest.mark.parametrize(
+    ("command", "suffix", "body"),
+    [
+        ("convert", ".plan", '{{"fileType":"Plan","mission":{nest}}}'),
+        ("migrate", ".yaml", "schema_version: mission.v6\nroute: {nest}"),
+    ],
+)
+def test_untrusted_documents_report_depth_as_bad_input(
+    tmp_path: Path, command: str, suffix: str, body: str
+) -> None:
+    """The nesting guard reached the estimator's loaders and nothing else.
+
+    A QGroundControl `.plan` arrives from a third party and a legacy mission
+    comes from wherever the operator kept it, but both parsed raw: json's
+    scanner raised RecursionError, nothing caught it, and the CLI reported an
+    internal error (exit 13) for what is a bad input (exit 11).
+    """
+    from typer.testing import CliRunner
+
+    from bvlos_sim.adapters.cli import CliExitCode, app
+
+    path = tmp_path / f"hostile{suffix}"
+    nest = "[" * 60_000 + "]" * 60_000
+    path.write_text(body.format(nest=nest), encoding="utf-8")
+
+    args = [command, str(path)]
+    if command == "convert":
+        args += ["--vehicle-profile", str(REPO_ROOT / "examples/vehicles/quadplane_v1.yaml")]
+        args += ["-o", str(tmp_path / "out.yaml")]
+    else:
+        args += ["--dry-run"]
+
+    result = CliRunner().invoke(app, args)
+
+    assert result.exit_code == int(CliExitCode.INVALID_INPUT)

@@ -46,6 +46,40 @@ def _finite_number(value: object, *, field: str) -> float:
     return number
 
 
+def _reject_now_non_waivable_acceptances(payload: dict[str, object]) -> None:
+    """Refuse a legacy waiver of a code that may no longer be accepted.
+
+    Some codes that ``constraints.accepted_warning_codes`` used to accept are
+    non-waivable now, so a file that was valid against an older release cannot
+    be upgraded field-for-field. Stripping the entries would be the only
+    automatic option and it would change what the mission says: the operator
+    wrote down that they had reviewed and accepted that state, and silently
+    deleting the record is not a migration. Refusing here rather than letting
+    mission.v7 validation fail also means the message names the codes and the
+    fix instead of blaming a vehicle limit the file never exceeded.
+    """
+    from bvlos_sim.estimator.core.enums import NON_WAIVABLE_WARNING_CODES
+
+    constraints = payload.get("constraints")
+    if not isinstance(constraints, dict):
+        return
+    accepted = constraints.get("accepted_warning_codes")
+    if not isinstance(accepted, list):
+        return
+    blocked = sorted(
+        {code for code in accepted if code in NON_WAIVABLE_WARNING_CODES}
+    )
+    if not blocked:
+        return
+    raise ValueError(
+        "mission.v6 constraints.accepted_warning_codes cannot be migrated: "
+        f"{', '.join(blocked)} may no longer be accepted, because each reports "
+        "that a gated evidence category was consulted but examined nothing, or "
+        "that a limit the vehicle profile itself declares was exceeded. Remove "
+        "the entries and supply the missing evidence, then migrate again"
+    )
+
+
 @register_migration(
     "mission",
     from_version=MISSION_V6,
@@ -56,6 +90,7 @@ def migrate_mission_v6_to_v7(payload: dict[str, object]) -> dict[str, object]:
 
     migrated = dict(payload)
     migrated["schema_version"] = MISSION_SCHEMA_VERSION
+    _reject_now_non_waivable_acceptances(migrated)
 
     airspace_value = migrated.get("airspace")
     if airspace_value is not None:

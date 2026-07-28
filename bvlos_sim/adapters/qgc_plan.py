@@ -573,6 +573,14 @@ def load_and_convert_plan(
         raw = json.loads(content)
     except json.JSONDecodeError as exc:
         raise ValueError(f"Unable to parse .plan JSON: {exc.msg}") from exc
+    except RecursionError as exc:
+        # A .plan arrives from a third party, so it gets the same treatment as
+        # every other untrusted document: json's scanner recurses per nesting
+        # level and raises rather than crashing, and an unhandled RecursionError
+        # would surface as an internal error instead of a bad input.
+        raise ValueError(
+            "Unable to parse .plan JSON: nesting is too deep."
+        ) from exc
 
     plan = _mapping(raw)
     if plan is None:

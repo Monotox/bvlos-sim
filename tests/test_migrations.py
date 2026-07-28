@@ -331,3 +331,41 @@ def test_migrate_unexpected_failure_emits_internal_error_envelope(
     message = _error_envelope(result)["message"]
     assert "RuntimeError" in message
     assert "synthetic write failure" in message
+
+
+def test_a_legacy_waiver_of_a_now_non_waivable_code_is_refused() -> None:
+    """A mission.v6 file valid against an older release cannot be upgraded.
+
+    Some codes accepted_warning_codes used to accept are non-waivable now, so
+    there is no field-for-field upgrade. Stripping the entries would delete the
+    operator's written record that they reviewed and accepted that state, which
+    is not a migration. The refusal has to name the codes and the fix: letting
+    mission.v7 validation fail instead produced a message blaming an exceedance
+    of a vehicle limit the file never exceeded.
+    """
+    payload = _legacy_payload()
+    payload["constraints"] = {
+        "accepted_warning_codes": ["GEOFENCE_ZERO_ZONES", "OBSTACLE_ZERO_FEATURES"]
+    }
+
+    with pytest.raises(ValueError) as excinfo:
+        migrate_mission_v6_to_v7(payload)
+
+    message = str(excinfo.value)
+    assert "GEOFENCE_ZERO_ZONES" in message
+    assert "OBSTACLE_ZERO_FEATURES" in message
+    assert "supply the missing evidence" in message
+
+
+def test_a_legacy_waiver_of_a_still_waivable_code_migrates() -> None:
+    """The refusal must be scoped to the codes that actually changed."""
+    payload = _legacy_payload()
+    payload["constraints"] = {
+        "accepted_warning_codes": ["GEOFENCE_EVALUATED_2D_ONLY"]
+    }
+
+    migrated = migrate_mission_v6_to_v7(payload)
+
+    assert migrated["constraints"]["accepted_warning_codes"] == [
+        "GEOFENCE_EVALUATED_2D_ONLY"
+    ]

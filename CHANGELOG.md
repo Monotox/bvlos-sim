@@ -89,15 +89,36 @@ and this project adheres to semantic versioning once public releases begin.
   runtime verifier reproduces the dataset digest and fitted parameters.
   Previously a `GO` computed from invented power coefficients was
   indistinguishable from one backed by flight data.
-- `constraints.accepted_warning_codes` rejects four codes: `MAX_WIND_EXCEEDED`,
-  `RESERVE_BELOW_FAILSAFE_ABORT_THRESHOLD`, `GROUND_RISK_FOOTPRINT_INVALID` and
-  `VEHICLE_WIND_ENVELOPE_UNDECLARED`. Each reports an exceedance of a limit the
-  vehicle profile declares, or a mission declaration that fails its own
-  invariants, so a mission file could previously waive the aircraft's own
-  envelope and still print `GO`. The checklist row is now `Warnings`, not
-  `Advisory warnings`, because not all of them are advisory.
+- **`constraints.accepted_warning_codes` now rejects nine codes**, up from
+  four: `MAX_WIND_EXCEEDED`, `RESERVE_BELOW_FAILSAFE_ABORT_THRESHOLD`,
+  `GROUND_RISK_FOOTPRINT_INVALID`, `VEHICLE_WIND_ENVELOPE_UNDECLARED`,
+  `GEOFENCE_ZERO_ZONES`, `GEOFENCE_COVERAGE_MISSING`, `OBSTACLE_ZERO_FEATURES`,
+  `OBSTACLE_COVERAGE_MISSING` and `OBSTACLE_KEEP_OUT_NOT_CONFIGURED`. Each
+  reports an exceedance of a limit the vehicle profile declares, a mission
+  declaration that fails its own invariants, or a gated evidence category that
+  was configured and consulted nothing — so a mission file could previously
+  waive the aircraft's own envelope, or the check on evidence it supplied
+  itself, and still print `GO`. **This is a breaking change for mission files**:
+  a `mission.v7` file listing any of the five new entries no longer loads, and
+  `migrate` refuses a `mission.v6` file that lists one rather than silently
+  deleting the operator's record of that judgement. The checklist row is now
+  `Warnings`, not `Advisory warnings`, because not all of them are advisory.
 
 ### Fixed
+
+- **The document nesting guard reached the estimator's loaders and nothing
+  else.** A QGroundControl `.plan` arrives from a third party and a legacy
+  mission comes from wherever the operator kept it, but both parsed raw, so a
+  deeply nested file surfaced as an internal error (exit 13) instead of the bad
+  input it is (exit 11).
+- **A legacy waiver of a now non-waivable code had no upgrade path and the
+  wrong explanation.** A `mission.v6` file accepting `GEOFENCE_ZERO_ZONES` was
+  valid against the released tool; `migrate` failed it through `mission.v7`
+  validation, whose message says the entry "reports an exceedance of a declared
+  vehicle limit" — untrue of five of the nine codes, and it sends the operator
+  to the wrong fix. The migration refuses it directly now, naming the codes and
+  the remedy, and each non-waivable code carries its own reason rather than one
+  borrowed sentence.
 
 - **The SORA footprint terrain check never reconstructed a fixed-wing loiter
   orbit.** It measured the orbit centre, so terrain under the flown ring was
