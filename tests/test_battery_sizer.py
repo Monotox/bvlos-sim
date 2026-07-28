@@ -102,13 +102,14 @@ def test_minimum_capacity_is_at_feasibility_boundary() -> None:
 
     assert minimum_estimate.energy is not None
     assert below_estimate.energy is not None
+    # Assert the boundary itself rather than which gate defines it: the sizer
+    # searches for the smallest feasible pack, and the binding constraint may
+    # be the landing reserve or the RTH reserve depending on the profile.
+    assert minimum_estimate.status is EstimateStatus.SUCCESS
+    assert below_estimate.status is EstimateStatus.INFEASIBLE
     assert (
         minimum_estimate.energy.reserve_at_landing_wh
         >= minimum_estimate.energy.reserve_threshold_wh
-    )
-    assert (
-        below_estimate.energy.reserve_at_landing_wh
-        < below_estimate.energy.reserve_threshold_wh
     )
 
 

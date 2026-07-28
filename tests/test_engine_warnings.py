@@ -6,11 +6,11 @@ from bvlos_sim.estimator import (
     LandingZone,
     WarningCode,
     estimate_mission_distance_time,
+    try_estimate_mission_distance_time,
 )
 from bvlos_sim.estimator.core.obstacle import Obstacle
 from bvlos_sim.estimator.environment.obstacle import ListObstacleProvider
 from bvlos_sim.schemas.mission import MissionAction, MissionPlan, RouteItem
-from bvlos_sim.schemas.vehicle import VehicleProfile
 from tests.helpers import make_mission, make_vehicle
 
 # Far enough from the 52.0N 4.0E route that no aircraft leaves the airfield and
@@ -18,10 +18,8 @@ from tests.helpers import make_mission, make_vehicle
 _FAR_SIDE_LAT = -80.0
 _FAR_SIDE_LON = -70.0
 
-# ~556 km due north of the route. Beyond the reference vehicle's 129.6 km reach
-# (900 Wh / 450 W = 2 h at 18 m/s) but well inside a ten-times-larger pack, so a
-# pair of tests can pin the envelope to the reach derivation rather than to a
-# hard-coded distance.
+# ~556 km due north of the route, well beyond the 100 km relevance buffer and
+# far enough that no vehicle profile can stretch the envelope to reach it.
 _BEYOND_REACH_LAT = 57.0
 
 
@@ -59,13 +57,6 @@ def _mast(obstacle_id: str, lat: float, lon: float) -> Obstacle:
             "uncertainty_m": 5.0,
         }
     )
-
-
-def _long_range_vehicle() -> VehicleProfile:
-    """Same aircraft with a ten-times-larger pack, so its reach is ten times longer."""
-    vehicle = make_vehicle()
-    vehicle.energy.battery_capacity_wh *= 10.0
-    return vehicle
 
 
 def test_zero_zone_geofence_file_emits_warning() -> None:
@@ -173,29 +164,62 @@ def test_one_relevant_obstacle_among_distant_ones_satisfies_the_check() -> None:
     assert WarningCode.OBSTACLE_COVERAGE_MISSING not in codes
 
 
-def test_relevance_envelope_grows_with_the_aircrafts_reach() -> None:
-    """The envelope is the furthest the aircraft can divert, not a fixed radius.
+def test_relevance_envelope_does_not_move_with_the_energy_model() -> None:
+    """The audited party must not set the auditor's threshold.
 
-    The same mast 556 km away is out of reach of the reference pack and inside
-    the reach of one ten times larger, which is what makes the margin defensible
-    rather than arbitrary.
+    The envelope used to be battery_capacity_wh / cruise_power_w *
+    cruise_speed_mps, so a vehicle profile could widen it until irrelevant
+    evidence counted — declaring 3 W of cruise power stretched it to 19 440 km
+    and made Antarctic assets certify a Netherlands route — or narrow it until
+    real evidence was rejected. Both directions are the same defect: a
+    relevance test whose scale is an operator input.
     """
     mission = make_mission()
     mission.constraints.min_obstacle_clearance_m = 25.0
     provider = ListObstacleProvider([_mast("distant", _BEYOND_REACH_LAT, 4.0)])
 
-    short_range = estimate_mission_distance_time(
-        mission, make_vehicle(), obstacle_provider=provider
-    )
-    long_range = estimate_mission_distance_time(
-        mission, _long_range_vehicle(), obstacle_provider=provider
+    tiny_power = make_vehicle()
+    tiny_power.energy.cruise_power_w = 3.0
+    huge_pack = make_vehicle()
+    huge_pack.energy.battery_capacity_wh *= 100.0
+
+    codes = [
+        {
+            warning.code
+            for warning in estimate_mission_distance_time(
+                mission, vehicle, obstacle_provider=provider
+            ).warnings
+        }
+        for vehicle in (make_vehicle(), tiny_power, huge_pack)
+    ]
+
+    # 556 km is outside the 100 km buffer for every one of them.
+    for observed in codes:
+        assert WarningCode.OBSTACLE_COVERAGE_MISSING in observed
+
+
+def test_a_small_pack_does_not_reject_evidence_beside_the_route() -> None:
+    """The narrow direction of the same defect, now unwaivable.
+
+    A 40 Wh pack shrank the envelope to 5.76 km and made the demo mast 6.45 km
+    away read as out-of-coverage. That warning is non-waivable, so a false
+    positive is an unappealable NO-GO.
+    """
+    mission = make_mission()
+    mission.constraints.min_obstacle_clearance_m = 25.0
+    provider = ListObstacleProvider([_mast("near", 52.06, 4.0)])
+    vehicle = make_vehicle()
+    vehicle.energy.battery_capacity_wh = 40.0
+
+    # try_ rather than the raising form: the pack is too small to fly the
+    # mission, which is exactly the profile that used to shrink the envelope.
+    # The relevance verdict must not depend on that.
+    result = try_estimate_mission_distance_time(
+        mission, vehicle, obstacle_provider=provider
     )
 
-    assert WarningCode.OBSTACLE_COVERAGE_MISSING in {
-        w.code for w in short_range.warnings
-    }
     assert WarningCode.OBSTACLE_COVERAGE_MISSING not in {
-        w.code for w in long_range.warnings
+        warning.code for warning in result.warnings
     }
 
 
@@ -319,10 +343,10 @@ def test_failsafe_abort_warning_emitted_when_reserve_below_abort_percent() -> No
 
 
 def test_failsafe_warn_warning_emitted_when_reserve_between_warn_and_abort() -> None:
-    # Default mission leaves ~95.4% reserve; warn=97% fires, abort=94% does not.
+    # Default mission leaves ~93.6% reserve; warn=95% fires, abort=92% does not.
     vehicle = make_vehicle()
     vehicle.failsafe = vehicle.failsafe.model_copy(
-        update={"low_battery_abort_percent": 94, "low_battery_warn_percent": 97}
+        update={"low_battery_abort_percent": 92, "low_battery_warn_percent": 95}
     )
     mission = make_mission()
 

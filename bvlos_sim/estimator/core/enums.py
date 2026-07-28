@@ -30,6 +30,7 @@ class FailureCode(StrEnum):
     UNSUPPORTED_ALTITUDE_REFERENCE_TERRAIN = "UNSUPPORTED_ALTITUDE_REFERENCE_TERRAIN"
     TERRAIN_COVERAGE_MISSING = "TERRAIN_COVERAGE_MISSING"
     POPULATION_COVERAGE_MISSING = "POPULATION_COVERAGE_MISSING"
+    WIND_COVERAGE_MISSING = "WIND_COVERAGE_MISSING"
     SORA_INPUT_UNSUPPORTED = "SORA_INPUT_UNSUPPORTED"
     UNSUPPORTED_LOITER_FOR_VEHICLE_CLASS = "UNSUPPORTED_LOITER_FOR_VEHICLE_CLASS"
     MISSING_REQUIRED_SPEED_PROFILE = "MISSING_REQUIRED_SPEED_PROFILE"
@@ -93,22 +94,41 @@ class WarningCode(StrEnum):
     POPULATION_DENSITY_DIMENSION_MISSING = "POPULATION_DENSITY_DIMENSION_MISSING"
     GUST_DATA_UNAVAILABLE = "GUST_DATA_UNAVAILABLE"
     ENERGY_MODEL_UNCALIBRATED = "ENERGY_MODEL_UNCALIBRATED"
+    ENERGY_MODEL_CALIBRATION_SELF_DECLARED = "ENERGY_MODEL_CALIBRATION_SELF_DECLARED"
+    ENERGY_MODEL_PARTIALLY_CALIBRATED = "ENERGY_MODEL_PARTIALLY_CALIBRATED"
+    HOVER_POWER_USED_AS_DESCENT_POWER = "HOVER_POWER_USED_AS_DESCENT_POWER"
     GROUND_RISK_FOOTPRINT_INVALID = "GROUND_RISK_FOOTPRINT_INVALID"
     VEHICLE_WIND_ENVELOPE_UNDECLARED = "VEHICLE_WIND_ENVELOPE_UNDECLARED"
 
 
 # Warnings that report an exceedance of a limit the vehicle profile itself
-# declares, or an evidence declaration that fails its own invariants.
-# Acknowledging one would let a mission file waive the aircraft's own envelope,
-# or waive the check on a footprint the same file declares, so
-# mission.constraints.accepted_warning_codes rejects them and they keep blocking
-# the operational GO verdict.
+# declares, an evidence declaration that fails its own invariants, or a gated
+# evidence category that was configured but consulted nothing. Acknowledging one
+# would let a mission file waive the aircraft's own envelope, waive the check on
+# a footprint the same file declares, or certify a check that examined no
+# evidence at all, so mission.constraints.accepted_warning_codes rejects them and
+# they keep blocking the operational GO verdict.
+#
+# The zero/coverage codes belong here for the same reason as the rest: the file
+# supplying the asset is the file that would waive it. An empty collection, or
+# one whose features all sit outside the route relevance envelope, means the
+# clearance check evaluated nothing — a result indistinguishable from supplying
+# no asset, which is missing evidence rather than a modeling caveat.
+# OBSTACLE_KEEP_OUT_NOT_CONFIGURED is the same statement made a third way:
+# every loaded obstacle has zero width and no clearance is configured, so only
+# an exact overflight could ever register. The check ran and consulted nothing,
+# and the mission file declaring the clearance is the file that would waive it.
 NON_WAIVABLE_WARNING_CODES = frozenset(
     {
         WarningCode.MAX_WIND_EXCEEDED.value,
         WarningCode.RESERVE_BELOW_FAILSAFE_ABORT_THRESHOLD.value,
         WarningCode.GROUND_RISK_FOOTPRINT_INVALID.value,
         WarningCode.VEHICLE_WIND_ENVELOPE_UNDECLARED.value,
+        WarningCode.GEOFENCE_ZERO_ZONES.value,
+        WarningCode.GEOFENCE_COVERAGE_MISSING.value,
+        WarningCode.OBSTACLE_ZERO_FEATURES.value,
+        WarningCode.OBSTACLE_COVERAGE_MISSING.value,
+        WarningCode.OBSTACLE_KEEP_OUT_NOT_CONFIGURED.value,
     }
 )
 

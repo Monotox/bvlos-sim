@@ -206,6 +206,10 @@ def _build_provider(
         document=document,
     )
 
+    metadata = payload.get("metadata")
+    spatial_model = (
+        metadata.get("spatial_model") if isinstance(metadata, dict) else None
+    )
     try:
         return SpatiotemporalWindProvider(
             time_s=time_s,
@@ -213,6 +217,7 @@ def _build_provider(
             lat=lat,
             lon=lon,
             values=values,
+            spatial_model=spatial_model if isinstance(spatial_model, str) else None,
         )
     except (TypeError, ValueError) as exc:
         raise WindGridLoadError(

@@ -128,8 +128,20 @@ def _render_batch_run_error(output_format: OutputFormat, result: BatchRunResult)
 
 
 def _render_batch_run_output(
-    output_format: OutputFormat, result: BatchRunResult
+    output_format: OutputFormat,
+    result: BatchRunResult,
+    *,
+    engineering_only: bool = False,
 ) -> str:
+    """Render one run's artifact.
+
+    ``engineering_only`` has to reach ``_render_output``. Without it the
+    ``--format summary`` file written per run graded the mission fail-closed
+    while the stdout table beside it graded it in engineering mode, so one run
+    printed ``FEASIBLE`` on the terminal and ``INFEASIBLE`` in its own file —
+    the renderer/verdict split ``batch_support._status_label`` exists to close,
+    reopened one directory over.
+    """
     if result.run_type == "scenario":
         if result.scenario_envelope is None:
             return _render_batch_run_error(output_format, result)
@@ -153,7 +165,12 @@ def _render_batch_run_output(
             terrain_provider=result.terrain_provider,
         )
     rendered_format = _envelope_output_format(output_format)
-    return _render_output(rendered_format, result.envelope, mission_id=result.id)
+    return _render_output(
+        rendered_format,
+        result.envelope,
+        mission_id=result.id,
+        engineering_only=engineering_only,
+    )
 
 
 def write_batch_outputs(
@@ -161,12 +178,15 @@ def write_batch_outputs(
     output_dir: Path,
     output_format: OutputFormat,
     results: list[BatchRunResult],
+    engineering_only: bool = False,
 ) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
     extension = _batch_output_extension(output_format)
     for result in results:
         _write_output(
-            _render_batch_run_output(output_format, result),
+            _render_batch_run_output(
+                output_format, result, engineering_only=engineering_only
+            ),
             output_dir / f"{result.id}{extension}",
         )
 

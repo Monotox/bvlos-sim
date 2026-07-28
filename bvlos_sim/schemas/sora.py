@@ -1,4 +1,4 @@
-"""SORA pre-assessment output schema (``sora-assessment.v3``).
+"""SORA pre-assessment output schema (``sora-assessment.v4``).
 
 This module is the data contract for the ``sora`` command. It is intentionally
 self-contained (no estimator imports) so that the schema layer stays free of a
@@ -24,7 +24,7 @@ from pydantic import (
 
 from bvlos_sim.schemas.numeric import FiniteFloat
 
-SORA_ASSESSMENT_SCHEMA_VERSION = "sora-assessment.v3"
+SORA_ASSESSMENT_SCHEMA_VERSION = "sora-assessment.v4"
 
 # The estimator implements one internally coherent methodology revision.  A
 # different revision must be rejected rather than silently mixing its labels
@@ -360,6 +360,7 @@ class SoraAdvisoryCode(StrEnum):
     """Advisory codes explaining why part of the assessment was not computed."""
 
     AIRSPACE_DESCRIPTOR_MISSING = "AIRSPACE_DESCRIPTOR_MISSING"
+    AIRSPACE_CLASS_EVIDENCE_INCOMPLETE = "AIRSPACE_CLASS_EVIDENCE_INCOMPLETE"
     GROUND_MITIGATION_CREDIT_REJECTED = "GROUND_MITIGATION_CREDIT_REJECTED"
     GROUND_RISK_NOT_COMPUTED = "GROUND_RISK_NOT_COMPUTED"
     OPERATION_OUTSIDE_SPECIFIC_CATEGORY = "OPERATION_OUTSIDE_SPECIFIC_CATEGORY"

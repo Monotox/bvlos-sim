@@ -1,12 +1,15 @@
 """Deterministic estimate command."""
 
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 
 import typer
 
 import bvlos_sim.adapters.cli_contract as cli
-from bvlos_sim.adapters.calibration import load_and_apply_calibration, load_calibration_profile
+from bvlos_sim.adapters.calibration import load_calibration_profile
+from bvlos_sim.adapters.calibration.io import load_verify_and_apply_calibration
+from bvlos_sim.adapters.flight_log import load_flight_trace
 from bvlos_sim.adapters.checklist_markdown import checklist_is_go
 from bvlos_sim.adapters.cli_support import (
     GENERATED_AT_OPTION,
@@ -142,7 +145,7 @@ def _render_estimate_sensitivity_output(
     mission_assets: MissionAssetBundle,
     mission_stem: str,
     wind_provider: WindProvider | None,
-    options: EstimationOptions,
+    options: EstimationOptions | None,
     power_steps_raw: str,
     wind_steps_raw: str,
     battery_steps_raw: str,
@@ -235,11 +238,16 @@ def _render_estimate_command_output(
     envelope: EstimatorResultEnvelope,
     result: MissionEstimate,
     mission_assets: MissionAssetBundle,
+    *,
+    engineering_only: bool = False,
 ) -> str:
     renderer = _ESTIMATE_OUTPUT_RENDERERS.get(output_format)
     if renderer is None:
         return _render_output(
-            output_format, envelope, mission_id=mission_assets.mission_id
+            output_format,
+            envelope,
+            mission_id=mission_assets.mission_id,
+            engineering_only=engineering_only,
         )
     return renderer(envelope, result, mission_assets)
 
@@ -300,7 +308,51 @@ def _exit_code_for_result(
     return _FAILURE_KIND_EXIT_CODES.get(failure.kind, cli.CliExitCode.INVALID_INPUT)
 
 
-def _write_internal_error_envelope(
+def _build_error_envelope(
+    error: Exception,
+    inputs: EnvelopeInputs | None,
+) -> EstimatorResultEnvelope:
+    """Envelope for an exception the estimator run did not model itself.
+
+    ``build_internal_error_envelope`` reports every exception as "Unexpected
+    internal error while running estimator CLI" with nothing but the class name
+    for context. That is the right message for a bug and the wrong one for a
+    mistyped ``--output`` directory, a read-only mount or a full disk, which
+    the operator can fix once told which path and what the OS said. The envelope
+    module stays the authority on structure; only the diagnostic naming the
+    cause is supplied here.
+    """
+    envelope = build_internal_error_envelope(error=error, inputs=inputs)
+    if not isinstance(error, OutputWriteError):
+        return envelope
+    diagnostic = envelope.diagnostics[0].model_copy(
+        update={"message": str(error), "context": error.to_context()}
+    )
+    return envelope.model_copy(update={"diagnostics": [diagnostic]})
+
+
+def _exit_code_for_output_write_error(error: OutputWriteError) -> cli.CliExitCode:
+    """Exit code for a failed output write.
+
+    A destination the CLI was told to use and could not is the operator's to
+    correct, which is what ``INVALID_INPUT`` means everywhere else in this
+    command — ``--no-clobber`` already exits it for the neighbouring "this
+    ``--output`` path is unusable" case. Reporting it as ``INTERNAL_ERROR``
+    told an automated runner the estimator had broken when the disk was full.
+    A write that landed but could not be confirmed durable is genuinely an
+    adapter runtime failure and stays ``INTERNAL_ERROR``.
+
+    Both are borrowed codes. An output-write failure warrants its own entry in
+    ``cli_contract.CliExitCode`` and its own row in the docs/cli.md table, which
+    would also let the envelope stop reporting the diagnostic code as
+    ``INTERNAL_ERROR``.
+    """
+    if error.destination_is_unusable:
+        return cli.CliExitCode.INVALID_INPUT
+    return cli.CliExitCode.INTERNAL_ERROR
+
+
+def _write_error_envelope(
     *,
     error: Exception,
     output_format: OutputFormat,
@@ -308,7 +360,7 @@ def _write_internal_error_envelope(
     inputs: EnvelopeInputs | None,
     retry_requested_output: bool,
 ) -> None:
-    envelope = build_internal_error_envelope(error=error, inputs=inputs)
+    envelope = _build_error_envelope(error, inputs)
     rendered = _render_estimate_error_output(output_format, envelope)
 
     if retry_requested_output and output is not None:
@@ -328,11 +380,30 @@ def _write_internal_error_envelope(
     typer.echo("Failed to write estimator output.", err=True)
 
 
+def _require_calibration_for_traces(
+    *, calibration: Path | None, calibration_traces: list[Path]
+) -> None:
+    """Refuse ``--calibration-traces`` with no profile to check them against.
+
+    Silently ignoring them would be the worst outcome: the operator asked for
+    the lineage check, got no error, and got an artifact reporting no
+    calibration at all.
+    """
+    if calibration_traces and calibration is None:
+        cli._exit_with_cli_error(
+            "--calibration-traces needs --calibration: the traces are checked "
+            "against a profile's dataset identifier, and no profile was given.",
+            command="estimate",
+            code=cli.CliExitCode.INVALID_INPUT,
+        )
+
+
 def _run_estimate_preflight(
     *,
     mission: Path,
     vehicle: Path,
     calibration: Path | None,
+    calibration_traces: list[Path],
     as_json: bool,
 ) -> None:
     """Validate inputs and referenced assets without running the estimator."""
@@ -352,7 +423,7 @@ def _run_estimate_preflight(
             f"mission: {mission.name}: OK{format_note_suffix(mission_check.notes)}"
         )
 
-    vehicle_check, _ = check_file(
+    vehicle_check, vehicle_result = check_file(
         role="vehicle", path_str=vehicle.name, loader=lambda: load_vehicle(vehicle)
     )
     files.append(vehicle_check)
@@ -360,14 +431,37 @@ def _run_estimate_preflight(
         text_lines.append(f"vehicle: {vehicle.name}: OK")
 
     if calibration is not None:
+        calibration_loader = (
+            (lambda: load_calibration_profile(calibration))
+            if vehicle_result is None
+            else (
+                lambda: load_verify_and_apply_calibration(
+                    vehicle_result[0],
+                    calibration,
+                    trace_paths=calibration_traces,
+                )
+            )
+        )
         calibration_check, _ = check_file(
             role="calibration",
             path_str=calibration.name,
-            loader=lambda: load_calibration_profile(calibration),
+            loader=calibration_loader,
         )
         files.append(calibration_check)
         if calibration_check.ok:
             text_lines.append(f"calibration: {calibration.name}: OK")
+
+    # Keep one row per trace as well as the cross-file calibration check above,
+    # so a malformed trace is named against its own path in the report.
+    for trace_path in calibration_traces:
+        trace_check, _ = check_file(
+            role="calibration-trace",
+            path_str=trace_path.name,
+            loader=partial(load_flight_trace, trace_path),
+        )
+        files.append(trace_check)
+        if trace_check.ok:
+            text_lines.append(f"calibration-trace: {trace_path.name}: OK")
 
     if mission_result is not None:
         files.extend(mission_asset_checks(mission_result[0], mission_path=mission))
@@ -418,8 +512,19 @@ def estimate(
         # Left unresolved for the same reason as the mission and vehicle
         # arguments: a failed load reports this path in the error envelope.
         help=(
-            "Optional calibration-profile.v1 JSON to layer on the vehicle. "
-            "Overrides matching performance fields; must reference this vehicle_id."
+            "Optional calibration-profile.v2 JSON to layer on the vehicle. "
+            "Overrides matching performance fields; must reference this vehicle_id "
+            "and be supplied with every source trace."
+        ),
+    ),
+    calibration_traces: list[Path] | None = typer.Option(
+        None,
+        "--calibration-traces",
+        # Unresolved for the same reason as the other input paths.
+        help=(
+            "Flight-trace.v1 JSON files the --calibration profile was fitted "
+            "from; repeat for each. The run is refused unless the traces "
+            "reproduce its dataset id and deterministic fitted parameters."
         ),
     ),
     wind_layer: list[str] | None = typer.Option(
@@ -476,11 +581,17 @@ def estimate(
 ) -> None:
     """Run deterministic mission estimation and static feasibility checks."""
 
+    trace_paths = list(calibration_traces or [])
+    _require_calibration_for_traces(
+        calibration=calibration, calibration_traces=trace_paths
+    )
+
     if validate_only:
         _run_estimate_preflight(
             mission=mission,
             vehicle=vehicle,
             calibration=calibration,
+            calibration_traces=trace_paths,
             as_json=is_json_format(validate_format),
         )
 
@@ -493,16 +604,24 @@ def estimate(
     try:
         provenance_metadata = _provenance_metadata(operator_id, generated_at)
         options = _build_estimation_options(fidelity, max_segment_length_m)
-        wind_provider = (
+        # Widened to the protocol on purpose: without --wind-layer this falls
+        # back to the mission's own SpatiotemporalWindProvider below, which a
+        # LayeredWindProvider annotation silently mistyped.
+        wind_provider: WindProvider | None = (
             LayeredWindProvider(_parse_wind_layers(wind_layer)) if wind_layer else None
         )
         mission_model, mission_document = load_mission(mission)
         vehicle_model, vehicle_document = load_vehicle(vehicle)
         if calibration is not None:
-            vehicle_model, calibration_document = load_and_apply_calibration(
-                vehicle_model, calibration
+            (
+                vehicle_model,
+                calibration_document,
+                calibration_lineage,
+            ) = load_verify_and_apply_calibration(
+                vehicle_model, calibration, trace_paths=trace_paths
             )
             mission_assets.calibration_document = calibration_document
+            mission_assets.calibration_lineage = calibration_lineage
         mission_assets.mission_id = mission_model.mission_id
         _populate_mission_assets(
             mission_assets,
@@ -553,6 +672,7 @@ def estimate(
                 envelope,
                 result,
                 mission_assets,
+                engineering_only=engineering_only,
             )
         _write_output(rendered, output)
         raise typer.Exit(
@@ -567,14 +687,16 @@ def estimate(
         try:
             _write_output(_render_estimate_error_output(format, envelope), output)
         except OutputWriteError as write_exc:
-            _write_internal_error_envelope(
+            _write_error_envelope(
                 error=write_exc,
                 output_format=format,
                 output=output,
                 inputs=envelope_inputs,
                 retry_requested_output=False,
             )
-            raise typer.Exit(code=int(cli.CliExitCode.INTERNAL_ERROR)) from write_exc
+            raise typer.Exit(
+                code=int(_exit_code_for_output_write_error(write_exc))
+            ) from write_exc
         raise typer.Exit(code=int(cli.CliExitCode.INVALID_INPUT)) from exc
     except (GeofenceLoadError, LandingZoneLoadError, ObstacleLoadError) as exc:
         result = _empty_failed_result(exc.failure)
@@ -595,28 +717,30 @@ def estimate(
         try:
             _write_output(_render_estimate_error_output(format, envelope), output)
         except OutputWriteError as write_exc:
-            _write_internal_error_envelope(
+            _write_error_envelope(
                 error=write_exc,
                 output_format=format,
                 output=output,
                 inputs=envelope_inputs,
                 retry_requested_output=False,
             )
-            raise typer.Exit(code=int(cli.CliExitCode.INTERNAL_ERROR)) from write_exc
+            raise typer.Exit(
+                code=int(_exit_code_for_output_write_error(write_exc))
+            ) from write_exc
         raise typer.Exit(code=int(_exit_code_for_result(result))) from exc
     except OutputWriteError as exc:
-        _write_internal_error_envelope(
+        _write_error_envelope(
             error=exc,
             output_format=format,
             output=output,
             inputs=envelope_inputs,
             retry_requested_output=False,
         )
-        raise typer.Exit(code=int(cli.CliExitCode.INTERNAL_ERROR)) from exc
+        raise typer.Exit(code=int(_exit_code_for_output_write_error(exc))) from exc
     except typer.Exit:
         raise
     except Exception as exc:
-        _write_internal_error_envelope(
+        _write_error_envelope(
             error=exc,
             output_format=format,
             output=output,

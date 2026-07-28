@@ -14,6 +14,32 @@ from bvlos_sim.estimator.execution.sensor_models import (
 from bvlos_sim.schemas.vehicle_sensors import SensorProfile
 
 _LARGE_VARIANCE = 1e8  # initial covariance meaning "unknown"
+_DEG_PER_M = 1.0 / 111_111.0
+# Random-walk rate of the autopilot's unaided horizontal position estimate, in
+# metres per root-second: position variance grows by its square every second.
+#
+# The prediction step integrates a rate (``P += q * dt_s``), so ``q`` has to be
+# a variance *per second*. It was computed as ``(horizontal_accuracy_m *
+# _DEG_PER_M) ** 2``, which is a plain variance in deg^2, leaving the one
+# second of the "per_s" in the name written down nowhere. Two things followed.
+#
+# The unstated time base made one second of dead reckoning inject the receiver's
+# entire stated accuracy — 2.5 m after 1 s, 52 m after the 436 s demo route.
+#
+# Worse, it took the *process* noise from the *measurement* noise parameter.
+# ``horizontal_accuracy_m`` is the receiver's 1-sigma fix noise and is used
+# correctly as R in _update_gps; it says nothing about how fast the estimate
+# decays without fixes, which is a property of the IMU and airspeed/heading
+# sensing. Running the tracker with ``availability=0.0``, where no fix is ever
+# produced and the parameter can have no physical effect at all, raising
+# ``horizontal_accuracy_m`` from 2.5 m to 50 m moved the 436 s unaided drift
+# from 72.7 m RMS to 1453.5 m RMS: a receiver that was switched off set the
+# airframe's dead-reckoning quality.
+#
+# The value below is the rate the shipped 2.5 m default already implied, so no
+# declared profile changes; it is a modelling assumption, not a calibrated
+# figure, and SensorProfile declares no IMU quality to derive one from.
+_DEAD_RECKONING_DRIFT_M_PER_ROOT_S = 2.5
 
 
 @dataclass(slots=True)
@@ -106,7 +132,7 @@ class EstimatedStateTracker:
         self.last_true_lat = true_lat
         self.last_true_lon = true_lon
 
-        drift_var_per_s = (gps.horizontal_accuracy_m / 111_111.0) ** 2
+        drift_var_per_s = (_DEAD_RECKONING_DRIFT_M_PER_ROOT_S * _DEG_PER_M) ** 2
         self.P_lat += drift_var_per_s * dt_s
         self.P_lon += drift_var_per_s * dt_s
         if dt_s <= 0.0:

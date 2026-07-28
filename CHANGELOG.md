@@ -12,18 +12,18 @@ and this project adheres to semantic versioning once public releases begin.
 - A complete-evidence reference mission that actually reaches `GO`:
   `examples/missions/pipeline_demo_001_go.yaml` with
   `examples/vehicles/quadplane_v1_complete.yaml` and the bundled calibration
-  profile. The project previously contained no `GO` verdict anywhere — not in a
-  golden fixture, an example, or a doc — so the passing branch of the readiness
-  gate was never exercised end to end and teams had no reference for what
-  complete evidence looks like. `tests/test_go_reference_mission.py` pins it,
-  including that dropping any single asset, or the calibration, returns it to
-  `NO-GO`.
+  profile plus its normalized source trace. The project previously contained no
+  `GO` verdict anywhere — not in a golden fixture, an example, or a doc — so the
+  passing branch of the readiness gate was never exercised end to end and teams
+  had no reference for what complete evidence looks like.
+  `tests/test_go_reference_mission.py` pins it, including that dropping any
+  single asset, the calibration, or its source trace returns it to `NO-GO`.
 - `data/obstacles/demo.geojson`, the first obstacle asset outside
   `tests/fixtures/`. Obstacle clearance is a gated evidence category and had no
   worked example.
-- `NOTICE.md` recording the ODbL 1.0 (OpenStreetMap) and CC BY 4.0 (Open-Meteo)
-  terms that apply to bundled example assets and to anything fetched with the
-  `bvlos-fetch-*` commands. Each fetch script now prints the applicable
+- `NOTICE.md` recording the ODbL 1.0 (OpenStreetMap), CC BY-NC 4.0 (openAIP),
+  and CC BY 4.0 plus API-tier terms (Open-Meteo) that apply to bundled example
+  assets and fetched data. Each fetch script now prints the applicable
   attribution to stderr. MIT never covered this data.
 - `.github/workflows/release.yml` publishing to PyPI from a version tag via
   Trusted Publishing, plus `.github/dependabot.yml`. CI built and smoke-tested a
@@ -31,27 +31,331 @@ and this project adheres to semantic versioning once public releases begin.
   clone.
 - macOS to the CI test matrix, so the `OS Independent` classifier has a
   non-Linux runner behind it.
+- A `mypy` gate, wired into CI and shipped as `bvlos_sim/py.typed` so downstream
+  importers get the annotations the code already carried. The gate is a
+  ratchet: every module is checked by default and the 46 still carrying
+  findings are listed as exclusions, so a new module is covered the moment it
+  exists. Run it with
+  `uv run --with mypy --with types-PyYAML mypy bvlos_sim`.
+- Provenance metadata on every fetched asset — `fetched_at`, source, licence,
+  and per-asset detail (bbox, void counts, wind validity window, obstacle base
+  altitude sources). Nothing had a fetch timestamp before, so a geofence
+  fetched before an AIRAC cycle read exactly like one fetched an hour ago, and
+  the flagship demo runs a 13-month-stale forecast without a murmur. The
+  estimator does not enforce these yet; the fields are the precondition.
+- `--api-key` / `$OPENAIP_API_KEY` and `$OPEN_METEO_API_KEY`, `--overpass-url`
+  / `$BVLOS_SIM_OVERPASS_URL`, and `--terrain-file` on `fetch_obstacles.py`.
 
 ### Changed
 
+- **Output contract versions bumped: `estimator-envelope.v10` → `v11`,
+  `scenario-report.v3` → `v4`, `sora-envelope.v3` → `v4`,
+  `sora-assessment.v3` → `v4`.** These envelopes gained
+  `provenance.calibration_lineage`, new `WarningCode`/`FailureCode` members and
+  a changed `vehicle_schema_version` Literal while their version strings stood
+  still. The models are `extra="forbid"` with strict enums, so a consumer
+  pinned on the old version could not parse an envelope after the upgrade —
+  including an uncalibrated run, where the new field is simply `null`.
+
+- **`vehicle.v5` is now `vehicle.v6`.** `energy.usable_capacity_curve` is
+  replaced by `energy.usable_capacity_fraction`, a single float in `(0, 1]`
+  defaulting to `1.0`. The curve looked like a state-of-charge model but the
+  estimator only ever evaluated it at `soc = 1.0`, which the ordering validator
+  made its maximum, so every physically natural sag curve was an exact no-op:
+  declaring `0.0 -> 0.50, 1.0 -> 1.00` produced the same `usable_energy_wh` as
+  declaring nothing. The scalar applies to the mission budget, the reserve
+  threshold, and the RTH and divert budgets alike; declaring `0.7` moves
+  `usable_energy_wh` from 675.0 Wh to 405.0 Wh on the reference pack. A file
+  still carrying the old key is rejected with a message naming the replacement.
+  Vehicle files carry no `schema_version`, so no migration is needed. Resolves
+  ticket 110 as Option B.
+
+  The same version also carries the calibration invariant below: a vehicle
+  declaring `calibration_status: log_calibrated` without an `energy_calibration`
+  block no longer loads. That is a second document-rejecting change, which
+  would ordinarily earn its own bump — but `vehicle.v6` has not been released,
+  so folding both into it keeps the published version history honest rather
+  than minting a `v7` nobody could ever have depended on.
+- `SECURITY.md` now names GitHub private vulnerability reporting as an
+  unconditional channel — it is enabled on the repository — and puts
+  malformed-input crashes explicitly in scope, since the tool parses
+  third-party GeoJSON and forecast grids.
 - **`vehicle.v4` is now `vehicle.v5`.** `calibration_status`
   (`manufacturer_derived` | `placeholder_values` | `log_calibrated`) is a typed
   top-level field instead of a free-form `metadata` convention the estimator
   ignored. A profile that is `placeholder_values` or declares nothing raises the
   new `ENERGY_MODEL_UNCALIBRATED` warning, which blocks `GO`. `--calibration`
-  stamps `log_calibrated` when it applies a fitted profile. Previously a `GO`
-  computed from invented power coefficients was indistinguishable from one
-  backed by flight data.
-- `constraints.accepted_warning_codes` rejects four codes: `MAX_WIND_EXCEEDED`,
-  `RESERVE_BELOW_FAILSAFE_ABORT_THRESHOLD`, `GROUND_RISK_FOOTPRINT_INVALID` and
-  `VEHICLE_WIND_ENVELOPE_UNDECLARED`. Each reports an exceedance of a limit the
-  vehicle profile declares, or a mission declaration that fails its own
-  invariants, so a mission file could previously waive the aircraft's own
-  envelope and still print `GO`. The checklist row is now `Warnings`, not
-  `Advisory warnings`, because not all of them are advisory.
+  plus every normalized source trace stamps `log_calibrated` only after the
+  runtime verifier reproduces the dataset digest and fitted parameters.
+  Previously a `GO` computed from invented power coefficients was
+  indistinguishable from one backed by flight data.
+- **`constraints.accepted_warning_codes` now rejects nine codes**, up from
+  four: `MAX_WIND_EXCEEDED`, `RESERVE_BELOW_FAILSAFE_ABORT_THRESHOLD`,
+  `GROUND_RISK_FOOTPRINT_INVALID`, `VEHICLE_WIND_ENVELOPE_UNDECLARED`,
+  `GEOFENCE_ZERO_ZONES`, `GEOFENCE_COVERAGE_MISSING`, `OBSTACLE_ZERO_FEATURES`,
+  `OBSTACLE_COVERAGE_MISSING` and `OBSTACLE_KEEP_OUT_NOT_CONFIGURED`. Each
+  reports an exceedance of a limit the vehicle profile declares, a mission
+  declaration that fails its own invariants, or a gated evidence category that
+  was configured and consulted nothing — so a mission file could previously
+  waive the aircraft's own envelope, or the check on evidence it supplied
+  itself, and still print `GO`. **This is a breaking change for mission files**:
+  a `mission.v7` file listing any of the five new entries no longer loads, and
+  `migrate` refuses a `mission.v6` file that lists one rather than silently
+  deleting the operator's record of that judgement. The checklist row is now
+  `Warnings`, not `Advisory warnings`, because not all of them are advisory.
 
 ### Fixed
 
+- **The document nesting guard reached the estimator's loaders and nothing
+  else.** A QGroundControl `.plan` arrives from a third party and a legacy
+  mission comes from wherever the operator kept it, but both parsed raw, so a
+  deeply nested file surfaced as an internal error (exit 13) instead of the bad
+  input it is (exit 11).
+- **A legacy waiver of a now non-waivable code had no upgrade path and the
+  wrong explanation.** A `mission.v6` file accepting `GEOFENCE_ZERO_ZONES` was
+  valid against the released tool; `migrate` failed it through `mission.v7`
+  validation, whose message says the entry "reports an exceedance of a declared
+  vehicle limit" — untrue of five of the nine codes, and it sends the operator
+  to the wrong fix. The migration refuses it directly now, naming the codes and
+  the remedy, and each non-waivable code carries its own reason rather than one
+  borrowed sentence.
+
+- **The SORA footprint terrain check never reconstructed a fixed-wing loiter
+  orbit.** It measured the orbit centre, so terrain under the flown ring was
+  never queried and the 1:1 ground-risk buffer filed to an authority could be
+  hundreds of metres too small. A gorge under the ring moved the reported
+  maximum AGL from 132 m to 432 m.
+- **Return-to-home and divert paths flew Dubins arcs at the vehicle's turn
+  radius but were billed flat cruise power**, while the mission's own turn arcs
+  paid the bank load factor — so the contingency budget was the optimistic one.
+  On a route whose worst return path is 86 % arc, charging the arcs flipped the
+  reserve margin negative. Only arc time is scaled; the straight run is
+  unchanged.
+- **ICAO Class A and B never became keep-out geofences.** An uncoordinated
+  route through Class B got no forbidden zone at all and the file looked
+  complete. Both fetch paths now write them, on the same reasoning the comment
+  already gave for C and D — 14 CFR 91.131, 91.135 and 107.41 all require a
+  clearance the flight has not obtained.
+- **Fetched geofences no longer carry a binding activation window.** openAIP's
+  `activeFrom`/`activeUntil` were written into the fields that remove a zone
+  from conflict checks while the same record declared its time scope
+  unresolved, so a lapsed window silently stopped a restricted area blocking
+  the route. The window is kept for audit and never disarms a keep-out.
+- Landing-zone states printed a divert reserve against the deliverable capacity
+  beside a threshold against nameplate; on a derated pack 156 of 601 states
+  read above a bar they had just failed.
+- The descent fallback now takes the greater of hover and cruise power, so the
+  claim that hover bounds powered descent from above is true rather than
+  assumed; the bank load factor is capped at a 60° sustained bank instead of
+  running to ×1092 on a 1 m declared turn radius; GeoJSON assets get the same
+  nesting guard as every other input instead of crashing to an internal error;
+  and a tile-download failure inside `fetch_all` is summarised rather than
+  aborting the run before wind and landing zones are attempted.
+
+- **A calibration profile fitting `cruise_power_w` alone vouched for the
+  coefficients it never fitted.** Clearing `ENERGY_MODEL_UNCALIBRATED` said the
+  vehicle's energy model came from observed flight; it was read as saying every
+  phase did. With the reference mission, real traces, and
+  `hover_power_w`/`descent_power_w` edited down to 1 W, the run printed
+  `Status: GO` with no warnings at all and 9.93 Wh against an honest 24.92 Wh.
+  The estimator now derives the coefficients each mission actually bills
+  against and raises the waivable `ENERGY_MODEL_PARTIALLY_CALIBRATED`, naming
+  each one and the value the vehicle file declares for it. The bundled profile
+  cannot fit `descent_power_w` from the example trace, so the reference mission
+  acknowledges the code rather than the threshold being kept wide enough to
+  keep the example green.
+- **`batch` and `scenario` dropped the non-waivable floor under
+  `--engineering-only`.** `estimate` exited 10 on a mission carrying
+  `GEOFENCE_ZERO_ZONES`; `batch` exited 0 and called it feasible, against a
+  contract `docs/cli.md` states twice. The floor now lives in one place all
+  three commands share.
+- **The wind grid's below-floor altitude clamp was unbounded.** A forecast
+  covering 3000-5000 m AMSL answered every query for a route at 12-132 m and
+  reported a clean GO. The clamp survives for 180 m below the lowest band —
+  derived from the fetcher's own contract, a 10 m axis floor above the highest
+  ground plus its 170 m relief limit — and fails closed beyond it.
+- `OBSTACLE_KEEP_OUT_NOT_CONFIGURED` joins the non-waivable set, which now
+  holds nine. Every loaded obstacle having zero width with no clearance
+  configured is the same "configured but consulted nothing" state as the four
+  zero/coverage codes, and the file declaring the clearance is the file that
+  would waive it.
+- Geofence altitude bounds must lie between -500 m and 18 300 m AMSL. Rejecting
+  `NaN` left the finite sentinels — `999999`, `FL999`, a ft/m mix-up — which
+  disarm a zone at every altitude exactly as `NaN` did.
+- `batch --engineering-only --format summary --output-dir` printed opposite
+  verdicts on stdout and in the per-run file, and `--engineering-only` printed
+  `FEASIBLE` beside exit 10.
+- Refusing a `BVLOS_SIM_TOOL_VERSION` override no longer raises under
+  `-W error`, which crashed the CLI with an exit code outside the documented
+  set purely because of a stale environment variable.
+
+- **Calibration provenance was self-asserted, and either path cleared the
+  warning that blocks a `GO`.** Adding one line — `calibration_status:
+  log_calibrated` — to a vehicle YAML whose `cruise_power_w` was the
+  placeholder 450 produced `Warnings NONE`, `Status: GO`, with no flight log
+  and no `--calibration`; the shipped example even carried the line
+  pre-written as a comment. Separately, a hand-typed profile with 1 W
+  coefficients, dataset string `"i-made-this-up"` and no trace ids flipped a
+  NO-GO into a GO. Operational `log_calibrated` credit now requires every
+  normalized source trace alongside the profile. The verifier recomputes the
+  content-addressed dataset and trace ids, reruns the deterministic fitter, and
+  compares the canonical digest of every fitted parameter before minting a
+  runtime-only proof. That proof is never serialized into a vehicle file, so a
+  copied `log_calibrated` plus `energy_calibration` block remains uncalibrated;
+  copying a genuine dataset digest while substituting 1 W is rejected too.
+  `manufacturer_derived` remains a legitimate operator attestation but raises
+  the separate waivable `ENERGY_MODEL_CALIBRATION_SELF_DECLARED`. The remaining
+  boundary is trace authenticity: hashes prove reproducibility and integrity,
+  not that a normalized trace describes a flight that actually occurred or that
+  its asserted `raw_log_sha256` was checked against raw log bytes.
+- **A fixed-wing orbit was sampled for population at a single point — its
+  centre.** An 80 m-radius loiter contributed one sample while the report
+  claimed a 160 m corridor, so up to 80 m of the footprint SORA 2.5 §4.2.4
+  requires was never assessed. On a worked case the filed iGRC was 3 where
+  sampling the orbit gives 6 — three bands. The orbit's ground track is now
+  walked, and a missing turn radius fails closed rather than silently
+  collapsing to the centre.
+- **`effective_resolution_m` was inert metadata.** The shipped example filed
+  "100 m" for cells that are 1113 m × 685 m at latitude 52 — an 11x
+  misstatement to the authority. The loader now checks the declaration against
+  the grid's own step, and the example states its real cell size.
+- **`build_population_grid.py` wrote bin edges under a node-grid header**, so a
+  grid built for a requested span covered only half of it once loaded. Builder
+  and loader now share one convention and one derivation.
+- The 1:1 ground-risk buffer now takes the lowest terrain anywhere inside the
+  full operational/contingency-volume plus Ground Risk Buffer corridor; a grid
+  that covers the centreline but not that width fails closed. The
+  `over_urban_area` air-volume descriptor remains operator evidence because
+  ground-population density does not establish aircraft encounter probability;
+  the containment column is the leftmost that achieves the required robustness,
+  matching the spec's worked example. An ICAO label with explicit altitude/time
+  scope refutes the declared worst case only when it implies a higher initial
+  ARC. Equal/lower-risk, unbounded, matching or absent labels do not verify it:
+  SORA permits multiple classifications across the operational volume, the
+  geofence asset contains keep-outs only, and NOTAM/TFR/UAS geo-zone currency
+  remains unassessed. The filed artifact states each of those boundaries.
+- **`--source openaip` never worked for anyone.** `api.openaip.net` does not
+  resolve; the live host is `api.core.openaip.net`. Fixing the host alone was
+  not enough — the Core API returns an `items` envelope, not `features`, its
+  records are flat rather than GeoJSON, and `icaoClass`/`type` are integer
+  enums that the string comparison could never match, so a corrected host would
+  still have written zero keep-out zones. Pagination was also unhandled. Stable
+  source record IDs and raw datum-aware vertical-limit objects are now retained;
+  unsupported AGL/flight-level conversion remains explicitly unresolved rather
+  than being mislabeled as AMSL.
+  openAIP supplies broader structured CTR/TMA coverage than the only working
+  alternative, which skips relation-based zones, but remains a
+  community-contributed static source rather than a complete/current briefing.
+- **openAIP airspace was attributed to OpenStreetMap under ODbL.** It is CC
+  BY-NC 4.0, and the attribution call sat outside both source branches. The
+  notice now matches openAIP's published allowance for bundling its free data
+  with a paid application that does not exclusively sell the data, rather than
+  inventing a share-alike term or a blanket commercial-use ban. Open-Meteo's
+  free API tier remains non-commercial and is stated separately.
+- **Obstacle clearance was quadratic and rebuilt pyproj transformers per
+  (obstacle, segment) pair** although the projection depends only on the
+  segment. 92% of runtime was transformer construction. A 100-obstacle mission
+  went from 94.0 s to 1.9 s (50x); 500 waypoints with 10 obstacles from 65 s to
+  7.6 s. Results are unchanged — verified by comparing full `MissionEstimate`
+  trees at full float precision, including a 29-violation conflict mission.
+- **One mission printed `FEASIBLE` through `--format summary` and `INFEASIBLE`
+  through `batch`**, against `docs/design.md`'s "no renderer-dependent
+  verdicts". Both now derive the label from one implementation, and
+  `--engineering-only` renders the verdict its own exit code reports rather
+  than contradicting it. The status token is the first whitespace-delimited
+  field: compare it for equality, never with `grep`, because `FEASIBLE` is a
+  substring of `INFEASIBLE`.
+- **`BVLOS_SIM_TOOL_VERSION` silently rewrote `tool_version`** in every
+  envelope, so the one field identifying which code produced a regulatory
+  artifact was forgeable by an environment variable. It is honoured only under
+  pytest now, where golden fixtures need it, and refused loudly elsewhere.
+- **`fetch_all.py` advertised assets it never wrote**, keying the pasteable
+  `assets:` block on whether the SRTM library was importable rather than on
+  whether the fetch succeeded — so a failed terrain fetch silently adopted
+  whatever file was already at that path.
+- **The reserve percentage and the reserve threshold were computed against
+  different capacity bases**, so a report could print a landing reserve above
+  its threshold on the line above `Feasible: false`. The printed percentages
+  now share the deliverable-capacity denominator; every Wh gate keeps the basis
+  it had, so no verdict moves.
+- **Sustained turns and fixed-wing orbits were billed at level-cruise power.**
+  A coordinated turn needs load factor `n = sec(atan(V²/gR))` and induced power
+  grows with lift squared, so such legs are now billed at `n²` times cruise —
+  an upper bound, because one calibrated cruise number cannot separate parasite
+  from induced power.
+- **GPS measurement noise was driving dead-reckoning drift.** `propagator_ekf`
+  used a deg² quantity as deg²/s, taking process noise from the measurement
+  parameter: a receiver with `availability: 0` and a 50 m accuracy figure
+  produced 1453 m of unaided drift where a 2.5 m figure produced 73 m. Affects
+  the stochastic diagnostic only, never the deterministic verdict, and no
+  shipped profile changes.
+- Output-write failures name the path and the OS reason instead of reporting
+  "Unexpected internal error"; `--format summary` no longer drops the
+  diagnostic message on an asset-load failure, so the one line an operator
+  reads at the flight line says which file was missing.
+- `ListObstacleProvider.provider_id` was never set — `slots=True` plus a custom
+  `__init__` left the declared default off the instance — so provenance
+  recorded the class name instead of `static_list`.
+- Non-retryable Overpass HTTP errors escaped as an uncaught `HTTPError`
+  traceback rather than the clean message every other failure produced.
+- All six runtime dependencies were unbounded `>=`; a future pydantic 3 or
+  shapely 3 would install cleanly into a fresh `pip install` and break at
+  runtime. Now capped at the next major, matching the reasoning already applied
+  to the pinned ruff rule set.
+- **Four more paths reached `GO` without the evidence the `GO` claimed**, all
+  reproduced end to end through the shipped CLI before being closed:
+  - `constraints.accepted_warning_codes` could waive `GEOFENCE_ZERO_ZONES`,
+    `OBSTACLE_ZERO_FEATURES` and both `*_COVERAGE_MISSING` codes, so the file
+    supplying an asset was the file waiving the check on it. Two empty
+    `FeatureCollection`s plus two acknowledged codes reproduced the reference
+    `GO` exactly, printing `0 conflicts across 0 zone(s)`. All four join
+    `NON_WAIVABLE_WARNING_CODES`, which now holds eight. `docs/missions.md`
+    already said these codes "block `GO`" and that the mechanism waives
+    "never missing evidence"; the code now agrees with the page.
+  - A `NaN` in a geofence `floor_m`/`ceiling_m` disarmed the zone instead of
+    failing. Every comparison against `NaN` is false, so the ordering validator
+    passed it and the activity test read the zone as inactive at every
+    altitude: one edited property turned `INFEASIBLE
+    [ROUTE_ENTERS_FORBIDDEN_ZONE]` into `FEASIBLE`. Rejected now at both the
+    GeoJSON loader and the domain model.
+  - The evidence-relevance envelope was
+    `battery_capacity_wh / cruise_power_w * cruise_speed_mps`, so the operator
+    whose evidence was being audited set the auditor's threshold. Declaring 3 W
+    of cruise power stretched it to 19 440 km and Antarctic assets certified a
+    Netherlands route with no warnings; a 40 Wh pack shrank it to 5.76 km and
+    rejected a real mast 6.45 km away. It is a fixed 100 km locality buffer
+    (`EVIDENCE_RELEVANCE_BUFFER_M`), matching how terrain and population
+    coverage already work.
+  - Out-of-coverage wind queries clamped to the nearest edge, so a forecast
+    grid covering Kansas answered every query for a route over the Netherlands
+    and the weather row read `PASS`. Queries outside `time_s`, `lat` or `lon`,
+    or above the top of `altitude_m`, now fail with `WIND_COVERAGE_MISSING`;
+    below the lowest altitude band they still clamp, because a forecast's
+    lowest band sits above ground level and every mission starts underneath it.
+    Closes ticket 109.
+- **A malformed YAML asset crashed the process with `SIGSEGV`.** libyaml's
+  parser recurses in C, so ~50 000 levels of nesting overran the stack before
+  any Python handler ran: no envelope, no diagnostic, an exit status outside the
+  documented contract, and one hostile file in a batch destroyed every other run
+  in the job. Document nesting is bounded before the parser sees it, using the
+  scanner (which tokenises iteratively and costs less than the load it guards).
+  The deepest asset this repository ships is 7 levels; the limit is 64. Deeply
+  nested JSON now reports the same input error instead of exit `13`.
+- **Powered descent was billed at cruise power.** An omitted
+  `energy.descent_power_w` fell back to `cruise_power_w` for every vehicle,
+  substituting the cheapest number in the profile for one of the most expensive
+  phases on an aircraft that descends on its lift rotors. No shipped vehicle
+  declares the field and the reference calibration reports it as unfittable, so
+  the fallback was the path that ran: it understated worst-case RTH energy on
+  the reference profile by 37%. Hover-capable vehicles now fall back to
+  `hover_power_w`, which bounds the work from above, and raise
+  `HOVER_POWER_USED_AS_DESCENT_POWER` so the substitution is visible. Fixed
+  wings keep the cruise fallback, which is conservative for them.
+- **Air temperature never reached the density model.** `isa_air_density_kgm3`
+  had always accepted a `temperature_offset_c` that no caller passed, so every
+  density correction assumed a standard day. `estimation.isa_temperature_offset_c`
+  now feeds the mission, RTH, divert and resource-power budgets alike: ISA+25
+  raises the reference mission's energy about 4%.
 - **Four paths reached `GO` without the evidence the `GO` claimed.** Each was a
   one-line edit to a file the operator authors, and each is now closed:
   - `--calibration` stamped `log_calibrated` — clearing
@@ -203,7 +507,7 @@ and this project adheres to semantic versioning once public releases begin.
 - Calibration profiles and parameter fitting (Ticket 083). A new `bvlos-sim
   calibrate VEHICLE TRACE [TRACE ...]` command fits a narrow set of vehicle
   performance parameters from observed flights and emits a versioned,
-  deterministic `calibration-profile.v1` artifact that *layers on* a base vehicle
+  deterministic `calibration-profile.v2` artifact that *layers on* a base vehicle
   (it references `base_vehicle_id`, never replacing the profile). It fits
   `cruise_speed_mps` (mean transit-phase groundspeed), `climb_rate_mps` /
   `descent_rate_mps` (mean vertical rate over climbing/descending records), and
@@ -212,11 +516,14 @@ and this project adheres to semantic versioning once public releases begin.
   estimator formula. Each fitted record carries the value, observed range, sample
   spread, sample count, applicable conditions, and provenance (source trace IDs,
   validation-report links, tool version); parameters with no samples are reported
-  in `notes`, never fabricated. Calibrations are opt-in everywhere via
-  `--calibration PATH` on `estimate`, `scenario`, and `validate`: the apply seam
-  overrides only the fitted fields on a re-validated vehicle copy, leaves behaviour
-  unchanged when absent, and rejects a `base_vehicle_id` mismatch as invalid input.
-  Output is a Markdown report or the `calibration-profile.v1` envelope
+  in `notes`, never fabricated. Calibrations are opt-in. `estimate` and
+  `scenario` require `--calibration PATH` plus one repeatable
+  `--calibration-traces TRACE` per source trace and reproduce the fit before
+  granting operational credit. `validate` applies a profile only as an
+  untrusted candidate against an independent trace. The apply seam overrides
+  only fitted fields on a re-validated vehicle copy, leaves behaviour unchanged
+  when absent, and rejects a `base_vehicle_id` mismatch as invalid input.
+  Output is a Markdown report or the `calibration-profile.v2` envelope
   (`--format json`); the fit is deterministic. New public API:
   `adapters.calibration.fit_calibration_profile`, `apply_calibration`,
   `load_and_apply_calibration`, `write_calibration_profile`,

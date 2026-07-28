@@ -5,12 +5,18 @@ dispatch, and leg estimation are delegated to smaller execution modules.
 """
 
 from collections.abc import Iterable, Sequence
-from math import atan2, cos, degrees, hypot, radians, sin, sqrt
+from math import atan2, cos, degrees, hypot, isclose, radians, sin, sqrt
 
 from pyproj import Geod
 
-from bvlos_sim.estimator.core.constants import SECONDS_PER_HOUR
-from bvlos_sim.estimator.core.enums import EstimateStatus, FailureKind, WarningCode
+from bvlos_sim.estimator.core.constants import EVIDENCE_RELEVANCE_BUFFER_M
+from bvlos_sim.estimator.core.enums import (
+    EnergyPowerSource,
+    EstimateStatus,
+    FailureCode,
+    FailureKind,
+    WarningCode,
+)
 from bvlos_sim.estimator.core.errors import EstimatorError
 from bvlos_sim.estimator.core.geofence import GeofenceZone
 from bvlos_sim.estimator.core.obstacle import Obstacle
@@ -32,9 +38,12 @@ from bvlos_sim.estimator.core.results import (
 from bvlos_sim.estimator.environment.obstacle import ObstacleProvider
 from bvlos_sim.estimator.environment.population import GridPopulationProvider
 from bvlos_sim.estimator.environment.terrain import TerrainProvider
-from bvlos_sim.estimator.environment.wind import WindProvider
+from bvlos_sim.estimator.environment.wind import WindCoverageUnavailable, WindProvider
 from bvlos_sim.estimator.execution.context_builder import build_estimation_context
-from bvlos_sim.estimator.execution.energy import evaluate_energy_feasibility
+from bvlos_sim.estimator.execution.energy import (
+    evaluate_energy_feasibility,
+    mission_isa_temperature_offset_c,
+)
 from bvlos_sim.estimator.execution.executors import execute_route_item
 from bvlos_sim.estimator.execution.geofence import evaluate_geofence_feasibility
 from bvlos_sim.estimator.execution.ground_risk import compute_ground_risk
@@ -51,15 +60,15 @@ from bvlos_sim.estimator.execution.runtime import EstimationContext
 from bvlos_sim.estimator.execution.weather import evaluate_weather_feasibility
 from bvlos_sim.estimator.execution.runtime.failure_translation import error_from_failure
 from bvlos_sim.estimator.execution.totals import sum_totals
+from bvlos_sim.schemas.calibration import (
+    REQUIRED_ENERGY_CALIBRATION_PARAMETERS,
+    CalibratedParameterName,
+    energy_calibration_coverage_gap,
+    energy_calibration_gap,
+)
 from bvlos_sim.schemas.mission import MissionPlan
 from bvlos_sim.schemas.vehicle import VehicleProfile
 from bvlos_sim.schemas.vehicle_enums import CalibrationStatus
-
-# Coefficient provenance that counts as validated. Anything else, including an
-# undeclared status, raises ENERGY_MODEL_UNCALIBRATED.
-_CALIBRATED_STATUSES = frozenset(
-    {CalibrationStatus.MANUFACTURER_DERIVED, CalibrationStatus.LOG_CALIBRATED}
-)
 
 
 def _raise_feasibility_failure(
@@ -98,6 +107,7 @@ def _rth_is_feasible(
     *,
     vehicle: VehicleProfile,
     route_legs: list[LegEstimate],
+    isa_temperature_offset_c: float = 0.0,
 ) -> bool | None:
     if resource is not None:
         return selected_resource_rth_is_feasible(
@@ -105,6 +115,7 @@ def _rth_is_feasible(
             route_legs,
             energy,
             resource,
+            isa_temperature_offset_c=isa_temperature_offset_c,
         )
     if energy is None or energy.rth_reserve_timeline is None:
         return None
@@ -118,6 +129,37 @@ def run_estimation(
 ) -> MissionEstimate:
     """Execute the estimator against a prepared context."""
 
+    try:
+        return _run_estimation(context, lz_unavailability=lz_unavailability)
+    except WindCoverageUnavailable as exc:
+        # Raised at the query site rather than in the weather check on purpose:
+        # transit, energy, divert and RTH all consume wind before the weather
+        # gate runs, so failing here is what stops an envelope being published
+        # with figures computed from a forecast for somewhere else.
+        context.fail(
+            kind=FailureKind.INVALID_INPUT,
+            code=FailureCode.WIND_COVERAGE_MISSING,
+            message=(
+                f"The wind grid does not cover this mission: {exc}. Re-fetch "
+                "wind for the area, altitude band and time window actually "
+                "being flown."
+            ),
+            route_item_index=None,
+            route_item_id=None,
+            context={
+                "axis": exc.axis,
+                "value": exc.value,
+                "grid_lower": exc.lower,
+                "grid_upper": exc.upper,
+            },
+        )
+
+
+def _run_estimation(
+    context: EstimationContext,
+    *,
+    lz_unavailability: list[frozenset[str]] | None = None,
+) -> MissionEstimate:
     validate_global_constraints(context)
     _check_route_structure(context)
 
@@ -130,7 +172,7 @@ def run_estimation(
 
     totals = sum_totals(context.route_legs)
     _check_max_wind(context)
-    _check_energy_model_calibration(context)
+    energy_model_is_credited = _check_energy_model_calibration(context)
     explicit_resource_systems = bool(context.vehicle.resource_systems)
     energy_evaluation = evaluate_energy_feasibility(
         context,
@@ -142,6 +184,11 @@ def run_estimation(
         context,
         energy=energy_evaluation.energy,
     )
+    # Which coefficients this mission bills against is only knowable once the
+    # phases have been resolved, so the coverage half of the calibration check
+    # runs here rather than beside the status half above.
+    if energy_model_is_credited and energy_evaluation.energy is not None:
+        _check_energy_calibration_covers_mission(context, energy_evaluation.energy)
 
     resource_evaluation = evaluate_resource_feasibility(
         context,
@@ -252,6 +299,9 @@ def run_estimation(
             resource_evaluation.resource,
             vehicle=context.vehicle,
             route_legs=context.route_legs,
+            isa_temperature_offset_c=mission_isa_temperature_offset_c(
+                context.mission
+            ),
         ),
         resource=resource_evaluation.resource,
         link=link_evaluation.link,
@@ -267,6 +317,10 @@ def run_estimation(
     ground_risk, ground_risk_warnings = compute_ground_risk(
         result,
         population_provider=context.population_provider,
+        # The orbit radius is a vehicle property the stored leg does not carry,
+        # so the sampler cannot reconstruct a fixed-wing loiter's ground track
+        # without it being handed down from here.
+        loiter_orbit_radius_m=context.vehicle.performance.turn_radius_m,
         characteristic_dimension_m=context.vehicle.characteristic_dimension_m,
         max_speed_mps=context.vehicle.performance.max_speed_mps,
         aircraft_mass_kg=(
@@ -318,25 +372,6 @@ def _check_ground_risk_footprint(
                 ),
             )
         )
-
-
-def _contingency_reach_m(context: EstimationContext) -> float:
-    """Outer bound on how far the aircraft can get from its planned route.
-
-    A full pack burned at cruise power is the longest flight the vehicle can
-    achieve, and cruise speed is the ground distance that buys, so the product
-    is the greatest distance any divert or return-to-home could ever cover from
-    a point on the route. Both fields are mandatory and strictly positive in the
-    schema, so this is always computable. Anything beyond this radius cannot be
-    reached even by pointing the aircraft straight at it and flying until the
-    battery is flat, which is what makes it the right scale for a relevance
-    test: evidence about ground the aircraft cannot occupy is evidence about
-    another mission.
-    """
-
-    energy = context.vehicle.energy
-    endurance_s = energy.battery_capacity_wh / energy.cruise_power_w * SECONDS_PER_HOUR
-    return endurance_s * context.vehicle.performance.cruise_speed_mps
 
 
 def _route_relevance_envelope(
@@ -436,8 +471,8 @@ def _warn_for_vacuous_geofence_evidence(context: EstimationContext) -> None:
         return
     # A zone conflicts only when the route enters it, so there is no declared
     # buffer to widen the envelope with the way an obstacle's keep-out volume
-    # does. Reach alone decides.
-    margin_m = _contingency_reach_m(context)
+    # does. The locality buffer alone decides.
+    margin_m = EVIDENCE_RELEVANCE_BUFFER_M
     if any(
         _any_coordinate_within_envelope(
             context,
@@ -458,10 +493,10 @@ def _warn_for_vacuous_geofence_evidence(context: EstimationContext) -> None:
             message=(
                 f"A geofence file is configured and holds "
                 f"{len(context.geofences)} zone(s), but none lies within "
-                f"{margin_m / 1000.0:.1f} km of the route — the furthest this "
-                "aircraft could divert from it. The clearance check evaluated "
-                "no airspace the mission can reach. Re-fetch geofences for the "
-                "area actually being flown before trusting this PASS."
+                f"{margin_m / 1000.0:.1f} km of the route. The file describes "
+                "somewhere else, so the clearance check evaluated no airspace "
+                "for this operating area. Re-fetch geofences for the area "
+                "actually being flown before trusting this PASS."
             ),
             leg_index=None,
             route_item_index=None,
@@ -484,14 +519,15 @@ def _warn_for_obstacles_outside_route_envelope(
     if envelope is None:
         return
     clearance_m = context.mission.constraints.min_obstacle_clearance_m or 0.0
-    reach_m = _contingency_reach_m(context)
-    widest_margin_m = reach_m
+    buffer_m = EVIDENCE_RELEVANCE_BUFFER_M
+    widest_margin_m = buffer_m
     for obstacle in obstacles:
         # An obstacle is capable of conflicting out to its own keep-out width,
-        # so that width sets a floor on the envelope even for an aircraft whose
-        # reach is shorter than its declared clearance.
+        # so that width sets a floor on the envelope. Inert while the buffer is
+        # 100 km, and deliberately kept so lowering the buffer cannot silently
+        # make the envelope narrower than something that can actually conflict.
         margin_m = max(
-            clearance_m + obstacle.radius_m + obstacle.uncertainty_m, reach_m
+            clearance_m + obstacle.radius_m + obstacle.uncertainty_m, buffer_m
         )
         widest_margin_m = max(widest_margin_m, margin_m)
         if _any_coordinate_within_envelope(
@@ -504,11 +540,10 @@ def _warn_for_obstacles_outside_route_envelope(
             message=(
                 f"An obstacle file is configured and holds {len(obstacles)} "
                 f"obstacle(s), but none lies within "
-                f"{widest_margin_m / 1000.0:.1f} km of the route — the furthest "
-                "this aircraft could divert from it. The clearance check "
-                "evaluated no vertical structure the mission can reach. "
-                "Re-fetch obstacles for the area actually being flown before "
-                "trusting this PASS."
+                f"{widest_margin_m / 1000.0:.1f} km of the route. The file "
+                "describes somewhere else, so the clearance check evaluated no "
+                "vertical structure for this operating area. Re-fetch obstacles "
+                "for the area actually being flown before trusting this PASS."
             ),
             leg_index=None,
             route_item_index=None,
@@ -595,11 +630,73 @@ def _warn_for_vacuous_obstacle_evidence(context: EstimationContext) -> None:
         )
 
 
-def _check_energy_model_calibration(context: EstimationContext) -> None:
-    """Warn when the vehicle's power coefficients have no stated provenance."""
+def _check_energy_model_calibration(context: EstimationContext) -> bool:
+    """Warn when the vehicle's power coefficients have no stated provenance.
+
+    Returns whether the energy model earned runtime calibration credit, which is
+    what makes the per-mission coverage question worth asking at all: a vehicle
+    that already raises ENERGY_MODEL_UNCALIBRATED is not additionally told which
+    coefficients the fit missed, because none of them are fitted evidence.
+
+    Three outcomes, because "has a provenance" and "has evidence" are different
+    questions:
+
+    * ``log_calibrated`` is silent only when runtime trace verification matches
+      the serialized evidence, current energy values, and required coefficient
+      coverage.
+    * ``log_calibrated`` with no matching runtime proof, or whose evidence does
+      not cover the required coefficients, raises ENERGY_MODEL_UNCALIBRATED.
+      The schema guarantees only that the serialized evidence exists; a vehicle
+      file can carry a hand-written block.
+    * ``manufacturer_derived`` raises ENERGY_MODEL_CALIBRATION_SELF_DECLARED. It
+      is an operator attestation that the numbers came from published data — a
+      documented and legitimate workflow (docs/cli.md), but an assertion, not a
+      measurement. Silence made it the cheapest way past every rule above: one
+      line, no artifact. The code is waivable, so the workflow survives; it just
+      has to be acknowledged in accepted_warning_codes, which leaves the
+      attestation on the record instead of in nobody's memory.
+    """
     status = context.vehicle.calibration_status
-    if status in _CALIBRATED_STATUSES:
-        return
+    if status is CalibrationStatus.LOG_CALIBRATED:
+        mismatch = _verified_calibration_mismatch(context)
+        if mismatch is not None:
+            context.warnings.append(
+                EstimatorWarning(
+                    code=WarningCode.ENERGY_MODEL_UNCALIBRATED,
+                    message=(
+                        "vehicle.calibration_status is log_calibrated, but this "
+                        "run has no matching runtime proof reproduced from the "
+                        f"source traces ({mismatch}). A serialized status or "
+                        "energy_calibration block is only a claim. Supply the "
+                        "calibration profile together with every source trace, "
+                        "or use manufacturer_derived for published coefficients."
+                    ),
+                    leg_index=None,
+                    route_item_index=None,
+                    route_item_id=None,
+                )
+            )
+            return False
+        return _check_energy_calibration_coverage(context)
+    if status is CalibrationStatus.MANUFACTURER_DERIVED:
+        context.warnings.append(
+            EstimatorWarning(
+                code=WarningCode.ENERGY_MODEL_CALIBRATION_SELF_DECLARED,
+                message=(
+                    "vehicle.calibration_status is manufacturer_derived, which "
+                    "attests that the power coefficients come from published "
+                    "data; nothing in this run checks that against observed "
+                    "flight. Accept the code to record the attestation, or fit "
+                    "a calibration profile from a real flight trace "
+                    "(bvlos-sim calibrate), then pass the profile with "
+                    "--calibration and its traces with --calibration-traces."
+                ),
+                leg_index=None,
+                route_item_index=None,
+                route_item_id=None,
+            )
+        )
+        return False
     declared = str(status) if status is not None else "not declared"
     context.warnings.append(
         EstimatorWarning(
@@ -608,7 +705,8 @@ def _check_energy_model_calibration(context: EstimationContext) -> None:
                 f"vehicle.calibration_status is {declared}, so every energy "
                 "figure below rests on unvalidated coefficients. Fit a "
                 "calibration profile from a real flight trace "
-                "(bvlos-sim calibrate) and pass it with --calibration, or set "
+                "(bvlos-sim calibrate), then pass the profile with --calibration "
+                "and its traces with --calibration-traces, or set "
                 "calibration_status to manufacturer_derived once the values "
                 "come from published data."
             ),
@@ -617,6 +715,222 @@ def _check_energy_model_calibration(context: EstimationContext) -> None:
             route_item_id=None,
         )
     )
+    return False
+
+
+def _verified_calibration_mismatch(context: EstimationContext) -> str | None:
+    """Explain why the runtime refit proof does not describe this vehicle."""
+    verification = context.verified_calibration
+    evidence = context.vehicle.energy_calibration
+    if verification is None:
+        return "source traces were not verified"
+    if evidence is None:  # pragma: no cover - VehicleProfile forbids this pairing
+        return "energy_calibration is absent"
+    if verification.base_vehicle_id != context.vehicle.vehicle_id:
+        return "the verified base vehicle id differs"
+    if verification.calibration_id != evidence.calibration_id:
+        return "the verified calibration id differs"
+    if (
+        verification.calibration_dataset_version
+        != evidence.calibration_dataset_version
+    ):
+        return "the verified dataset id differs"
+    if sorted(set(verification.source_trace_ids)) != evidence.source_trace_ids:
+        return "the verified source trace ids differ"
+    verified_names = [name for name, _value in verification.fitted_energy_values]
+    if verified_names != evidence.fitted_energy_parameters:
+        return "the verified fitted-energy parameter set differs"
+    for parameter, fitted_value in verification.fitted_energy_values:
+        if getattr(context.vehicle.energy, parameter.value) != fitted_value:
+            return f"vehicle.energy.{parameter.value} differs from the verified fit"
+    return None
+
+
+def _check_energy_calibration_coverage(context: EstimationContext) -> bool:
+    """Raise the uncalibrated warning when the fit misses a required coefficient.
+
+    Returns whether the fit earns runtime calibration credit.
+    """
+    evidence = context.vehicle.energy_calibration
+    if evidence is None:  # pragma: no cover - VehicleProfile forbids this pairing
+        return False
+    gap = energy_calibration_gap(set(evidence.fitted_energy_parameters))
+    if not gap:
+        return True
+    missing = ", ".join(parameter.value for parameter in gap)
+    context.warnings.append(
+        EstimatorWarning(
+            code=WarningCode.ENERGY_MODEL_UNCALIBRATED,
+            message=(
+                f"vehicle.energy_calibration fits {len(evidence.fitted_energy_parameters)} "
+                f"energy coefficient(s) but not {missing}, which every mission "
+                "bills against, so the energy figures below still rest on "
+                "unvalidated coefficients. Fit a profile from a trace that "
+                "covers the missing phase."
+            ),
+            leg_index=None,
+            route_item_index=None,
+            route_item_id=None,
+        )
+    )
+    return False
+
+
+#: Which fitted coefficient a resolved phase power came out of. The estimator
+#: names its power sources by vehicle field path; the calibration schema names
+#: them by field. Same four numbers, two vocabularies.
+_ENERGY_PARAMETER_BY_POWER_SOURCE: dict[EnergyPowerSource, CalibratedParameterName] = {
+    EnergyPowerSource.CRUISE_POWER: CalibratedParameterName.CRUISE_POWER_W,
+    EnergyPowerSource.HOVER_POWER: CalibratedParameterName.HOVER_POWER_W,
+    EnergyPowerSource.CLIMB_POWER: CalibratedParameterName.CLIMB_POWER_W,
+    EnergyPowerSource.DESCENT_POWER: CalibratedParameterName.DESCENT_POWER_W,
+}
+
+
+def _check_energy_calibration_covers_mission(
+    context: EstimationContext,
+    energy: EnergyEstimate,
+) -> None:
+    """Name the coefficients this mission bills against that the fit never touched.
+
+    A verified profile clears ENERGY_MODEL_UNCALIBRATED for the *vehicle*: its
+    energy model was fitted from observed flight. It says nothing about whether
+    the phases this particular route flies were among the ones fitted. Fitting
+    cruise alone used to silence the warning for every other coefficient,
+    including ones no trace ever touched and this mission spends real energy on:
+    with the shipped reference mission, the genuine fitted cruise, real traces,
+    and hover_power_w and descent_power_w edited down to 1.0 W, the run printed
+    ``Status: GO`` with no warnings at all and 9.93 Wh against the honest
+    profile's 24.92 Wh.
+
+    The code is waivable, so a partly-fitted profile still gets to fly — it just
+    has to be acknowledged in accepted_warning_codes, which puts the operator's
+    judgement of the gap on the record rather than in nobody's memory. The
+    shipped reference mission is itself in this position and acknowledges it.
+    """
+    evidence = context.vehicle.energy_calibration
+    if evidence is None:  # pragma: no cover - VehicleProfile forbids this pairing
+        return
+    consumed = _consumed_energy_parameters(context, energy)
+    gap = energy_calibration_coverage_gap(
+        set(evidence.fitted_energy_parameters),
+        consumed,
+    )
+    if not gap:
+        return
+    # Name the declared value beside each unfitted coefficient. Acknowledging
+    # this code is a per-code judgement, so a mission that legitimately accepts
+    # an unfitted descent power also accepts whatever number the vehicle file
+    # puts there — a fabricated 1 W reads exactly like an honest 900 W once the
+    # waiver is in place. The waiver cannot be scoped to a value, so the value
+    # goes in the message, where a reviewer reading the artifact will see it.
+    missing = ", ".join(
+        f"{parameter.value}={_declared_energy_value(context, parameter)}"
+        for parameter in gap
+    )
+    context.warnings.append(
+        EstimatorWarning(
+            code=WarningCode.ENERGY_MODEL_PARTIALLY_CALIBRATED,
+            message=(
+                "vehicle.energy_calibration was verified against its source "
+                f"traces, but it does not fit {missing}, which this mission "
+                "bills energy against. Those phases are still costed at the "
+                "declared value shown, so the energy and reserve figures "
+                "below are only partly backed by observed flight. Fit a profile "
+                "from a trace covering the missing phase, or accept the code to "
+                "record that judgement."
+            ),
+            leg_index=None,
+            route_item_index=None,
+            route_item_id=None,
+        )
+    )
+
+
+def _declared_energy_value(
+    context: EstimationContext,
+    parameter: CalibratedParameterName,
+) -> str:
+    """The number the vehicle file declares for an unfitted coefficient."""
+    value = getattr(context.vehicle.energy, parameter.value, None)
+    return "undeclared" if value is None else f"{value:g} W"
+
+
+def _consumed_energy_parameters(
+    context: EstimationContext,
+    energy: EnergyEstimate,
+) -> set[CalibratedParameterName]:
+    """Energy coefficients this mission's reported figures actually depend on.
+
+    Taken from the estimator's own resolution rather than re-derived, so the two
+    cannot drift: every leg records the power source ``_resolve_leg_power``
+    settled on, fallbacks included, so a hover-capable descent with no
+    descent_power_w reports hover_power_w — the coefficient really billed.
+
+    ``EnergyLegEstimate.power_source`` does undercount. ``_resolve_leg_energy``
+    costs a mixed leg's vertical and horizontal shares separately and then
+    reports only the vertical source, so the horizontal share is invisible here.
+    What it hides is always exactly ``cruise_power_w``, because the horizontal
+    share has no other resolver, and cruise is in
+    REQUIRED_ENERGY_CALIBRATION_PARAMETERS already: a fit missing it never gets
+    this far. Seeding the set with the required coefficients therefore closes the
+    undercount completely rather than papering over it.
+
+    The route legs are not the whole bill. The RTH reserve timeline is computed
+    for every mission and gates the GO, and its terminal vertical phase climbs or
+    descends to the planned home altitude whether or not any route leg does, on
+    the same fallback ladder — see ``_contingency_energy_parameters``.
+
+    Known boundary: divert paths to landing zones bill the same way but against
+    landing-zone altitudes, which may be undeclared and resolved from terrain at
+    the sampled point, so they cannot be derived here. They can only add a
+    coefficient the route and the RTH miss when a zone sits *above* the aircraft
+    while home sits below it and no leg climbs, since every other case is a
+    descent this already names.
+    """
+    consumed = {
+        _ENERGY_PARAMETER_BY_POWER_SOURCE[leg.power_source] for leg in energy.legs
+    }
+    consumed |= set(REQUIRED_ENERGY_CALIBRATION_PARAMETERS)
+    consumed |= _contingency_energy_parameters(context)
+    return consumed
+
+
+def _contingency_energy_parameters(
+    context: EstimationContext,
+) -> set[CalibratedParameterName]:
+    """Coefficients the return-to-home reserve gate bills that no leg need touch.
+
+    ``_build_rth_reserve_timeline`` estimates an RTH from the end of every leg,
+    and ``_emergency_vertical_energy`` bills the descent or climb onto the
+    planned home altitude — the phase ``descent_power_fallback_w`` exists for,
+    where the shipped reference profile once understated worst-case RTH energy by
+    37%. A level route with a home below it consumes a descent coefficient and no
+    leg records one.
+
+    The ladder is the resolvers' own, asserted against descent_power_fallback_w
+    in the tests so the two cannot drift apart silently.
+    """
+    energy_model = context.vehicle.energy
+    home_altitude_amsl_m = context.mission.planned_home.altitude_amsl_m
+    consumed: set[CalibratedParameterName] = set()
+    for leg in context.route_legs:
+        vertical_delta_m = home_altitude_amsl_m - leg.end_alt_amsl_m
+        if isclose(vertical_delta_m, 0.0):
+            continue
+        if vertical_delta_m > 0.0:
+            consumed.add(
+                CalibratedParameterName.CLIMB_POWER_W
+                if energy_model.climb_power_w is not None
+                else CalibratedParameterName.CRUISE_POWER_W
+            )
+        elif energy_model.descent_power_w is not None:
+            consumed.add(CalibratedParameterName.DESCENT_POWER_W)
+        elif context.capabilities.hover:
+            consumed.add(CalibratedParameterName.HOVER_POWER_W)
+        else:
+            consumed.add(CalibratedParameterName.CRUISE_POWER_W)
+    return consumed
 
 
 def _check_max_wind(context: EstimationContext) -> None:
@@ -814,6 +1128,7 @@ def try_estimate_mission_distance_time(
                 exc.resource,
                 vehicle=vehicle,
                 route_legs=exc.partial_legs,
+                isa_temperature_offset_c=mission_isa_temperature_offset_c(mission),
             ),
             resource=exc.resource,
             link=exc.link,

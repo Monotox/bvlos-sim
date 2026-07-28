@@ -25,7 +25,7 @@ from bvlos_sim.adapters.operational_readiness import (
 )
 from bvlos_sim.estimator.core.results import MissionEstimate
 
-from tests.test_go_reference_mission import CALIBRATION, MISSION, VEHICLE
+from tests.test_go_reference_mission import CALIBRATION_ARGS, MISSION, VEHICLE
 
 runner = CliRunner()
 
@@ -39,8 +39,7 @@ def baseline() -> MissionEstimate:
             "estimate",
             str(MISSION),
             str(VEHICLE),
-            "--calibration",
-            str(CALIBRATION),
+            *CALIBRATION_ARGS,
             "--format",
             "json",
         ],

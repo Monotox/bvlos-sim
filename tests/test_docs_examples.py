@@ -11,11 +11,11 @@ every YAML example on it passes ``--validate-only`` exactly as written; these
 tests hold it to the stronger promise it implies, which is that following the
 page gets you to a ``GO``.
 
-*Outputs*: ``examples/real_world/README.md`` quotes command output verbatim.
-Those numbers rotted once already — the reserve percentage, the flight time,
-the failure code, the energy total and the sized battery capacity were all
-stale. The tests at the bottom re-run the commands and pin what the README
-claims to what the CLI prints.
+*Outputs*: ``examples/real_world/README.md`` and ``docs/getting-started.md``
+quote command output verbatim. Those numbers rotted once already — the reserve
+percentage, the flight time, the failure code, the energy total and the sized
+battery capacity were all stale. The tests at the bottom re-run the commands and
+pin what each page claims to what the CLI prints.
 """
 
 from __future__ import annotations
@@ -35,7 +35,9 @@ from bvlos_sim.schemas.vehicle import VehicleProfile
 REPO_ROOT = Path(__file__).resolve().parents[1]
 _DOC = REPO_ROOT / "docs" / "missions.md"
 _REAL_WORLD_README = REPO_ROOT / "examples" / "real_world" / "README.md"
+_GETTING_STARTED = REPO_ROOT / "docs" / "getting-started.md"
 _CALIBRATION = REPO_ROOT / "examples/calibration/quadplane_v1_calibration.json"
+_CALIBRATION_TRACE = REPO_ROOT / "examples/flight_logs/pipeline_demo_001_trace.json"
 
 runner = CliRunner()
 
@@ -89,7 +91,7 @@ def test_minimal_mission_example_validates() -> None:
 
 
 def test_vehicle_example_validates() -> None:
-    blocks = _yaml_blocks("## Vehicle (`vehicle.v5`)")
+    blocks = _yaml_blocks("## Vehicle (`vehicle.v6`)")
     assert blocks, "missions.md lost its vehicle example"
     VehicleProfile.model_validate(yaml.safe_load(blocks[0]))
 
@@ -112,7 +114,7 @@ def test_resource_systems_example_validates_on_the_vehicle_example() -> None:
     """
     blocks = _yaml_blocks("### Resource systems")
     assert blocks, "missions.md lost its resource_systems example"
-    vehicle = yaml.safe_load(_yaml_blocks("## Vehicle (`vehicle.v5`)")[0])
+    vehicle = yaml.safe_load(_yaml_blocks("## Vehicle (`vehicle.v6`)")[0])
     vehicle.update(yaml.safe_load(blocks[0]))
     profile = VehicleProfile.model_validate(vehicle)
     assert [system.resource_id for system in profile.resource_systems] == [
@@ -131,7 +133,7 @@ def doc_pair(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
     mission = directory / "mission.yaml"
     vehicle = directory / "vehicle.yaml"
     mission.write_text(_yaml_blocks("## Mission (`mission.v7`)")[0], encoding="utf-8")
-    vehicle.write_text(_yaml_blocks("## Vehicle (`vehicle.v5`)")[0], encoding="utf-8")
+    vehicle.write_text(_yaml_blocks("## Vehicle (`vehicle.v6`)")[0], encoding="utf-8")
     return mission, vehicle
 
 
@@ -213,7 +215,7 @@ def test_doc_blocks_compose_into_a_go(tmp_path: Path) -> None:
         "wind_grid_file": str(REPO_ROOT / "examples/wind/pipeline_wind_grid.yaml"),
     }
 
-    vehicle_blocks = _yaml_blocks("## Vehicle (`vehicle.v5`)")
+    vehicle_blocks = _yaml_blocks("## Vehicle (`vehicle.v6`)")
     vehicle = yaml.safe_load(vehicle_blocks[0])
     vehicle.update(yaml.safe_load(_yaml_blocks("### Resource systems")[0]))
 
@@ -223,7 +225,12 @@ def test_doc_blocks_compose_into_a_go(tmp_path: Path) -> None:
     vehicle_path.write_text(yaml.safe_dump(vehicle), encoding="utf-8")
 
     readiness = _estimate(
-        mission_path, vehicle_path, "--calibration", str(_CALIBRATION)
+        mission_path,
+        vehicle_path,
+        "--calibration",
+        str(_CALIBRATION),
+        "--calibration-traces",
+        str(_CALIBRATION_TRACE),
     )["operational_readiness"]
     assert readiness["missing_evidence"] == []
     assert readiness["failed_checks"] == []
@@ -375,3 +382,296 @@ def test_readme_names_a_size_battery_pair_that_works() -> None:
     assert "quadplane_small_battery_sizing.yaml" in _REAL_WORLD_README.read_text(
         encoding="utf-8"
     )
+
+
+# --- docs/getting-started.md quotes real output -----------------------------
+#
+# The tutorial is the page that carries the numbers, and it was the only major
+# user-facing page no test covered — which is exactly why drift landed there.
+# Its step-4 GO block quoted a reserve figure that two separate changes had
+# moved (billing powered descent at hover power, and the n^2 load-factor
+# penalty on fixed-wing arcs), and nothing failed. These tests re-run each
+# tutorial step and pin both halves of what the page promises: the headline
+# figures it prints, and the exit code it tells you to expect.
+
+_ALPINE_MISSION = REPO_ROOT / "examples/real_world/alpine_mission.yaml"
+_QUADPLANE_V1 = REPO_ROOT / "examples/real_world/quadplane_v1.yaml"
+_GO_MISSION = REPO_ROOT / "examples/missions/pipeline_demo_001_go.yaml"
+_GO_VEHICLE = REPO_ROOT / "examples/vehicles/quadplane_v1_complete.yaml"
+
+_RESERVE_LINE = re.compile(
+    r"reserve [\d.]+ Wh above threshold "
+    r"\([\d.]+ Wh at landing, [\d.]+ Wh threshold\)"
+)
+
+
+@pytest.fixture(scope="module")
+def getting_started() -> str:
+    return _GETTING_STARTED.read_text(encoding="utf-8")
+
+
+def _energy_line(stdout: str) -> str:
+    """The `reserve N Wh above threshold (...)` clause of a checklist run."""
+    match = _RESERVE_LINE.search(stdout)
+    assert match, f"checklist printed no energy line:\n{stdout}"
+    return match.group(0)
+
+
+def test_getting_started_step_1_checklist_is_current(getting_started: str) -> None:
+    """Step 1's energy figures and its NO-GO exit code.
+
+    The page quotes the reserve, the energy at landing and the threshold in one
+    line. Pinning the whole clause means any of the three moving fails here.
+    """
+    result = runner.invoke(
+        app,
+        [
+            "estimate",
+            str(_ALPINE_MISSION),
+            str(_QUADPLANE_V1),
+            "--format",
+            "checklist",
+        ],
+    )
+    assert result.exit_code == 10, result.output
+    assert "The exit code is `10`" in getting_started
+
+    line = _energy_line(result.stdout)
+    assert line in getting_started, (
+        f"docs/getting-started.md step 1 is stale.\nCLI prints: {line!r}"
+    )
+
+
+def test_getting_started_step_1_names_every_warning(getting_started: str) -> None:
+    """A warning the tutorial does not name is a warning it does not explain.
+
+    The page went from one warning to two when powered descent started being
+    billed at hover power, and the `Warnings` count and `Blocked by:` line it
+    quotes both went stale silently.
+    """
+    envelope = _estimate(_ALPINE_MISSION, _QUADPLANE_V1)
+    codes = {warning["code"] for warning in envelope["result"]["warnings"]}
+    assert codes, "the alpine demo is expected to raise warnings"
+    missing = {code for code in codes if code not in getting_started}
+    assert not missing, (
+        f"docs/getting-started.md never mentions {sorted(missing)}, which the "
+        "step-1 checklist prints and which blocks the GO it explains."
+    )
+
+
+def test_getting_started_step_2_summary_line_is_current(getting_started: str) -> None:
+    """`--engineering-only` prints FEASIBLE and exits 0, exactly as quoted."""
+    result = runner.invoke(
+        app,
+        [
+            "estimate",
+            str(_ALPINE_MISSION),
+            str(_QUADPLANE_V1),
+            "--format",
+            "summary",
+            "--engineering-only",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    line = result.stdout.strip()
+    assert line.startswith("FEASIBLE"), line
+    assert line in getting_started, (
+        f"docs/getting-started.md step 2 is stale.\nCLI prints: {line!r}"
+    )
+
+
+def test_getting_started_step_2_claim_about_dropping_the_flag() -> None:
+    """The page says the same run without the flag is INFEASIBLE at exit 10.
+
+    The summary's status token follows the readiness gate, so a mission that is
+    computationally fine still reads INFEASIBLE when evidence is missing. That
+    is the sentence the tutorial uses to explain why the flag exists.
+    """
+    gated = runner.invoke(
+        app,
+        ["estimate", str(_ALPINE_MISSION), str(_QUADPLANE_V1), "--format", "summary"],
+    )
+    assert gated.exit_code == 10, gated.output
+    assert gated.stdout.strip().startswith("INFEASIBLE")
+
+    engineering = runner.invoke(
+        app,
+        [
+            "estimate",
+            str(_ALPINE_MISSION),
+            str(_QUADPLANE_V1),
+            "--format",
+            "summary",
+            "--engineering-only",
+        ],
+    )
+    # Same reserve percentage on both sides; only the verdict word differs.
+    reserve = re.search(r"reserve [-−\d.]+ %", gated.stdout)
+    assert reserve and reserve.group(0) in engineering.stdout
+
+
+def test_getting_started_step_3_summary_line_is_current(getting_started: str) -> None:
+    """The infeasible counter-example, with its failure code."""
+    result = runner.invoke(
+        app,
+        [
+            "estimate",
+            str(_ALPINE_INFEASIBLE),
+            str(_SMALL_BATTERY),
+            "--format",
+            "summary",
+        ],
+    )
+    assert result.exit_code == 10, result.output
+    line = result.stdout.strip()
+    assert "[RESERVE_BELOW_THRESHOLD]" in line, line
+    assert line in getting_started, (
+        f"docs/getting-started.md step 3 is stale.\nCLI prints: {line!r}"
+    )
+
+
+def test_getting_started_step_3_size_battery_figures_are_current(
+    getting_started: str,
+) -> None:
+    """Every figure the page quotes from the elided `size-battery` block.
+
+    The block is an excerpt, so this pins the lines it does show rather than the
+    whole stdout — including the `## Battery Sizing:` header the page used to
+    drop silently.
+    """
+    result = runner.invoke(
+        app,
+        ["size-battery", str(_ALPINE_INFEASIBLE), str(_SMALL_BATTERY_SIZING)],
+    )
+    assert result.exit_code == 0, result.output
+
+    quoted = [
+        line.strip()
+        for line in result.stdout.splitlines()
+        if line.startswith(
+            (
+                "## Battery Sizing:",
+                "Mission energy required:",
+                "Reserve threshold",
+                "Minimum feasible capacity:",
+                "Maximum feasible capacity:",
+                "Recommendation:",
+                "Status:",
+            )
+        )
+    ]
+    assert len(quoted) == 7, result.stdout
+    for line in quoted:
+        assert line in getting_started, (
+            f"docs/getting-started.md no longer quotes {line!r} from size-battery"
+        )
+
+
+def test_getting_started_step_4_go_block_is_current(getting_started: str) -> None:
+    """The tutorial's climax: the screen that proves the numbers are real.
+
+    This is the assertion the page most needs. Its reserve figure moved twice in
+    one day with nothing failing, because no test read this page.
+    """
+    result = runner.invoke(
+        app,
+        [
+            "estimate",
+            str(_GO_MISSION),
+            str(_GO_VEHICLE),
+            "--calibration",
+            str(_CALIBRATION),
+            "--calibration-traces",
+            str(_CALIBRATION_TRACE),
+            "--format",
+            "checklist",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert "Status: GO" in result.stdout, result.stdout
+    assert (
+            "Acknowledged warnings     1      ENERGY_MODEL_PARTIALLY_CALIBRATED"
+        ) in result.stdout, result.stdout
+
+    line = _energy_line(result.stdout)
+    assert line in getting_started, (
+        f"docs/getting-started.md step 4 (the GO block) is stale.\n"
+        f"CLI prints: {line!r}"
+    )
+
+
+def test_getting_started_step_4_every_quoted_checklist_row_is_current(
+    getting_started: str,
+) -> None:
+    """The GO block is quoted whole, so every row of it has to match."""
+    result = runner.invoke(
+        app,
+        [
+            "estimate",
+            str(_GO_MISSION),
+            str(_GO_VEHICLE),
+            "--calibration",
+            str(_CALIBRATION),
+            "--calibration-traces",
+            str(_CALIBRATION_TRACE),
+            "--format",
+            "checklist",
+        ],
+    )
+    rows = [
+        line.rstrip()
+        for line in result.stdout.splitlines()
+        if line.startswith(("✓", "✗", "◌"))
+    ]
+    assert rows, result.stdout
+    for row in rows:
+        assert row in getting_started, (
+            f"docs/getting-started.md step 4 no longer quotes {row!r}"
+        )
+
+
+def test_getting_started_step_4_claim_that_dropping_calibration_blocks_it() -> None:
+    """"Drop the `--calibration` flag and run it again: ... back to NO-GO." """
+    result = runner.invoke(
+        app,
+        ["estimate", str(_GO_MISSION), str(_GO_VEHICLE), "--format", "checklist"],
+    )
+    assert result.exit_code == 10, result.output
+    assert "Status: NO-GO" in result.stdout
+    assert "ENERGY_MODEL_UNCALIBRATED" in result.stdout
+
+
+def test_getting_started_step_5_validate_only_exit_codes(getting_started: str) -> None:
+    """`--validate-only` exits 0 on a good pair, and the page quotes its output."""
+    result = runner.invoke(
+        app,
+        [
+            "estimate",
+            str(_ALPINE_MISSION),
+            str(_QUADPLANE_V1),
+            "--validate-only",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    for line in result.stdout.strip().splitlines():
+        assert line.strip() in getting_started, (
+            f"docs/getting-started.md no longer quotes {line.strip()!r}"
+        )
+
+
+def test_getting_started_links_to_a_heading_that_exists(getting_started: str) -> None:
+    """The page deep-links into missions.md; the schema version is in the anchor.
+
+    `vehicle.v5` became `vehicle.v6` and the anchor rotted into a 404 that no
+    link checker in this repo would catch.
+    """
+    anchors = set(re.findall(r"missions\.md#([\w-]+)", getting_started))
+    assert anchors, "step 3 lost its link into missions.md"
+
+    headings = _DOC.read_text(encoding="utf-8").splitlines()
+    slugs = {
+        re.sub(r"[^\w\s-]", "", heading.lstrip("# ").lower()).strip().replace(" ", "-")
+        for heading in headings
+        if heading.startswith("#")
+    }
+    assert anchors <= slugs, f"dead anchors into missions.md: {sorted(anchors - slugs)}"

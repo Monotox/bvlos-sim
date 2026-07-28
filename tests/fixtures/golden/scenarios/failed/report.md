@@ -3,7 +3,7 @@
 - Scenario: `pipeline-failed-v1`
 - Status: `failed`
 - Assertions: 2 passed, 1 failed, 0 skipped, 1 unsupported
-- Envelope schema: `scenario-report.v3`
+- Envelope schema: `scenario-report.v4`
 - Tool version: `0.0.0-test`
 
 ## Assertion Results
@@ -51,16 +51,19 @@
 ## Energy Feasibility
 
 - Feasible: `true`
-- Total energy Wh: `45.39`
+- Total energy Wh: `57.89`
 - Battery capacity Wh: `900.00`
+- Deliverable capacity Wh: `900.00`
 - Usable energy Wh: `675.00`
-- Reserve threshold percent: `25.00`
+- Reserve policy percent of battery capacity: `25.00`
 - Reserve threshold Wh: `225.00`
-- Reserve at landing Wh: `854.61`
-- Reserve at landing percent: `94.96`
+- Reserve threshold percent of deliverable capacity: `25.00`
+- Reserve at landing Wh: `842.11`
+- Reserve at landing percent of deliverable capacity: `93.57`
 - Energy legs: `5`
 
 ## Warnings
 
 - `LOITER_ASSUMED_ZERO_GROUND_DISTANCE`: Loiter dwell modeled as station-keep hold with zero ground-path distance in estimator v1.
-- `ENERGY_MODEL_UNCALIBRATED`: vehicle.calibration_status is not declared, so every energy figure below rests on unvalidated coefficients. Fit a calibration profile from a real flight trace (bvlos-sim calibrate) and pass it with --calibration, or set calibration_status to manufacturer_derived once the values come from published data.
+- `ENERGY_MODEL_UNCALIBRATED`: vehicle.calibration_status is not declared, so every energy figure below rests on unvalidated coefficients. Fit a calibration profile from a real flight trace (bvlos-sim calibrate), then pass the profile with --calibration and its traces with --calibration-traces, or set calibration_status to manufacturer_derived once the values come from published data.
+- `HOVER_POWER_USED_AS_DESCENT_POWER`: vehicle.energy.descent_power_w is missing, so powered descent is billed at hover power. The substitution is conservative but unmeasured; declare descent_power_w to budget the descent against the aircraft's real draw.

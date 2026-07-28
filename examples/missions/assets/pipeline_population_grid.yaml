@@ -11,7 +11,10 @@ metadata:
   source: Example authority-approved conservative population map
   population_year: 2026
   native_resolution_m: 100.0
-  effective_resolution_m: 100.0
+  # The 0.01 degree step makes these cells 1113 m north-south by 685 m
+  # east-west at latitude 52. The coarser dimension is what the filed
+  # figure has to state: it is the detail the aggregation smoothed away.
+  effective_resolution_m: 1113.2
   value_semantics: conservative_cell_maximum
   authority_assessment_reference: Example population assessment POP-001, rev 1
   valid_from: 2026-01-01T00:00:00Z

@@ -15,7 +15,10 @@ from bvlos_sim.estimator.core.results import (
     ResourceEstimate,
     ResourceSystemEstimate,
 )
-from bvlos_sim.estimator.execution.energy import adjusted_cruise_power_for_vehicle
+from bvlos_sim.estimator.execution.energy import (
+    adjusted_cruise_power_for_vehicle,
+    mission_isa_temperature_offset_c,
+)
 from bvlos_sim.estimator.execution.runtime import EstimationContext
 from bvlos_sim.schemas.resource_link import (
     LinkAvailability,
@@ -78,6 +81,7 @@ def evaluate_resource_feasibility(
         context.route_legs,
         energy,
         include_rth=context.mission.constraints.require_rth_reserve,
+        isa_temperature_offset_c=mission_isa_temperature_offset_c(context.mission),
     )
     systems = [
         _evaluate_resource_system(
@@ -88,6 +92,7 @@ def evaluate_resource_feasibility(
             route_legs=context.route_legs,
             required_peak_power_w=required_peak_power_w,
             enforce_rth_reserve=context.mission.constraints.require_rth_reserve,
+            isa_temperature_offset_c=mission_isa_temperature_offset_c(context.mission),
         )
         for system in context.vehicle.resource_systems
     ]
@@ -170,6 +175,7 @@ def _required_peak_power_w(
     energy: EnergyEstimate,
     *,
     include_rth: bool,
+    isa_temperature_offset_c: float = 0.0,
 ) -> float:
     peak_power_w = _peak_power_w(energy)
     if not include_rth or energy.rth_reserve_timeline is None:
@@ -179,6 +185,7 @@ def _required_peak_power_w(
             adjusted_cruise_power_for_vehicle(
                 vehicle,
                 altitude_amsl_m=leg.end_alt_amsl_m,
+                isa_temperature_offset_c=isa_temperature_offset_c,
             )
             for leg in route_legs
         ),
@@ -217,6 +224,7 @@ def _rth_reserve_is_feasible(
     *,
     vehicle: VehicleProfile,
     route_legs: list[LegEstimate],
+    isa_temperature_offset_c: float = 0.0,
 ) -> bool | None:
     timeline = energy.rth_reserve_timeline
     if timeline is None:
@@ -231,6 +239,7 @@ def _rth_reserve_is_feasible(
             route_legs,
             energy,
             include_rth=True,
+            isa_temperature_offset_c=isa_temperature_offset_c,
         )
 
     capacity_wh = _battery_capacity(system, energy)
@@ -249,6 +258,7 @@ def _rth_reserve_is_feasible(
                 / adjusted_cruise_power_for_vehicle(
                     vehicle,
                     altitude_amsl_m=leg.end_alt_amsl_m,
+                    isa_temperature_offset_c=isa_temperature_offset_c,
                 ),
             )
             for leg in route_legs
@@ -272,6 +282,7 @@ def selected_resource_rth_is_feasible(
     route_legs: list[LegEstimate],
     energy: EnergyEstimate | None,
     resource: ResourceEstimate | None,
+    isa_temperature_offset_c: float = 0.0,
 ) -> bool | None:
     """Resolve RTH feasibility against the selected explicit resource."""
     if energy is None or resource is None or resource.selected_resource_id is None:
@@ -291,6 +302,7 @@ def selected_resource_rth_is_feasible(
         energy,
         vehicle=vehicle,
         route_legs=route_legs,
+        isa_temperature_offset_c=isa_temperature_offset_c,
     )
 
 
@@ -334,11 +346,11 @@ def _battery_nameplate_capacity(
 
 
 def _battery_capacity(system: ResourceSystemConfig, energy: EnergyEstimate) -> float:
-    """Deliverable capacity after usable-curve derating, never nameplate.
+    """Deliverable capacity after scalar derating, never nameplate.
 
     Declaring any resource system hands the mission battery gate and the RTH
     gate to this module, so it has to apply the same derating those gates do.
-    Budgeting a resource pack at nameplate let a declared usable_capacity_curve
+    Budgeting a resource pack at nameplate let a declared capacity derating
     stop derating anything the moment a resource system existed. A pack
     declared on the resource system is derated too: it is the same aircraft.
     """
@@ -385,6 +397,7 @@ def _battery_resource_estimate(
     route_legs: list[LegEstimate],
     required_peak_power_w: float,
     enforce_rth_reserve: bool,
+    isa_temperature_offset_c: float = 0.0,
 ) -> ResourceSystemEstimate:
     capacity_wh = _battery_capacity(system, energy)
     threshold_wh = _battery_reserve_threshold_wh(system, energy)
@@ -402,6 +415,7 @@ def _battery_resource_estimate(
             energy,
             vehicle=vehicle,
             route_legs=route_legs,
+            isa_temperature_offset_c=isa_temperature_offset_c,
         )
         is False
     ):
@@ -463,6 +477,7 @@ def _hybrid_resource_estimate(
     route_legs: list[LegEstimate],
     required_peak_power_w: float,
     enforce_rth_reserve: bool,
+    isa_temperature_offset_c: float = 0.0,
 ) -> ResourceSystemEstimate:
     residual_energy_wh = _hybrid_residual_energy_wh(system, energy)
     capacity_wh = _battery_capacity(system, energy)
@@ -481,6 +496,7 @@ def _hybrid_resource_estimate(
             energy,
             vehicle=vehicle,
             route_legs=route_legs,
+            isa_temperature_offset_c=isa_temperature_offset_c,
         )
         is False
     ):
@@ -528,6 +544,7 @@ def _evaluate_resource_system(
     route_legs: list[LegEstimate],
     required_peak_power_w: float,
     enforce_rth_reserve: bool,
+    isa_temperature_offset_c: float = 0.0,
 ) -> ResourceSystemEstimate:
     if system.kind == ResourceSystemKind.ONBOARD_BATTERY:
         return _battery_resource_estimate(
@@ -538,6 +555,7 @@ def _evaluate_resource_system(
             route_legs=route_legs,
             required_peak_power_w=required_peak_power_w,
             enforce_rth_reserve=enforce_rth_reserve,
+            isa_temperature_offset_c=isa_temperature_offset_c,
         )
     if system.kind == ResourceSystemKind.EXTERNAL_POWER:
         return _external_resource_estimate(
@@ -555,6 +573,7 @@ def _evaluate_resource_system(
             route_legs=route_legs,
             required_peak_power_w=required_peak_power_w,
             enforce_rth_reserve=enforce_rth_reserve,
+            isa_temperature_offset_c=isa_temperature_offset_c,
         )
     return _unsupported_resource_estimate(
         system,

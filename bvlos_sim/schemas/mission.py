@@ -239,6 +239,18 @@ class MissionEstimation(BaseModel):
             "sorted; the estimator picks the highest layer not exceeding the query altitude."
         ),
     )
+    isa_temperature_offset_c: FiniteFloat = Field(
+        default=0.0,
+        ge=-60.0,
+        le=60.0,
+        description=(
+            "Deviation of forecast air temperature from the ISA standard "
+            "atmosphere, in kelvin, applied when scaling phase power for air "
+            "density. Defaults to 0 (standard day). A warm day is less dense "
+            "and costs more power: ISA+25 at sea level raises cruise energy by "
+            "about 8% against a standard-day estimate."
+        ),
+    )
     min_groundspeed_mps: FiniteFloat | None = Field(
         default=None,
         description="Optional mission-level minimum operational groundspeed in m/s.",
@@ -334,6 +346,44 @@ class RouteItem(BaseModel):
     def validate_action_requirements(self) -> "RouteItem":
         validate_route_item_invariants(self)
         return self
+
+
+_NON_WAIVABLE_DEFAULT_REASON = "cannot be waived by the file that declares it"
+
+#: Why each non-waivable code cannot be accepted, so the error names the fix.
+_NON_WAIVABLE_REASONS = {
+    "MAX_WIND_EXCEEDED": "reports an exceedance of a limit the vehicle profile declares",
+    "RESERVE_BELOW_FAILSAFE_ABORT_THRESHOLD": (
+        "reports an exceedance of a limit the vehicle profile declares"
+    ),
+    "VEHICLE_WIND_ENVELOPE_UNDECLARED": (
+        "reports that the vehicle declares no wind limit, so its envelope "
+        "cannot be checked at all"
+    ),
+    "GROUND_RISK_FOOTPRINT_INVALID": (
+        "reports that this mission's own declared ground-risk footprint fails "
+        "its invariants"
+    ),
+    "GEOFENCE_ZERO_ZONES": (
+        "reports that the configured geofence file holds no zones, so the "
+        "clearance check consulted nothing"
+    ),
+    "GEOFENCE_COVERAGE_MISSING": (
+        "reports that no configured geofence zone lies near the route, so the "
+        "clearance check consulted nothing relevant"
+    ),
+    "OBSTACLE_ZERO_FEATURES": (
+        "reports that no obstacle was consulted at all"
+    ),
+    "OBSTACLE_COVERAGE_MISSING": (
+        "reports that no configured obstacle lies near the route, so the "
+        "clearance check consulted nothing relevant"
+    ),
+    "OBSTACLE_KEEP_OUT_NOT_CONFIGURED": (
+        "reports that every loaded obstacle has zero width with no clearance "
+        "configured, so only an exact overflight could register"
+    ),
+}
 
 
 class MissionConstraints(BaseModel):
@@ -457,10 +507,14 @@ class MissionConstraints(BaseModel):
                     f"warning code; valid codes: {', '.join(sorted(valid))}"
                 )
             if code in NON_WAIVABLE_WARNING_CODES:
+                # The reason has to match the code. Five of the nine report a
+                # gated evidence category that consulted nothing, which is not
+                # an exceedance of anything; telling that operator their file
+                # exceeds a vehicle limit sends them to the wrong fix.
                 raise ValueError(
-                    f"accepted_warning_codes entry {code!r} reports an "
-                    "exceedance of a declared vehicle limit and cannot be "
-                    "accepted; non-waivable codes: "
+                    f"accepted_warning_codes entry {code!r} "
+                    f"{_NON_WAIVABLE_REASONS.get(code, _NON_WAIVABLE_DEFAULT_REASON)} "
+                    "and cannot be accepted; non-waivable codes: "
                     f"{', '.join(sorted(NON_WAIVABLE_WARNING_CODES))}"
                 )
             if code in seen:

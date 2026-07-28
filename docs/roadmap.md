@@ -13,13 +13,19 @@ lost-link/wind-change/landing-zone events, Monte Carlo sampling and
 stochastic propagation diagnostics, SORA 2.5 pre-assessment, battery sizing,
 QGC import/export, batch manifests, flight-log ingestion with
 validation/calibration, and a live ArduPilot SITL evidence pipeline. All of
-it is covered by golden-fixture and behavior tests (1600+ tests).
+it is covered by golden-fixture and behavior tests — 2200 at the time of
+writing; `uv run pytest --collect-only -q | tail -1` prints the current count.
 
 ## Known gaps
 
-- **No live data.** NOTAM/airspace feeds, live weather, UTM/U-space, Remote
-  ID, and traffic integrations do not exist; every input is a static file
-  (tickets 058, 070, 071).
+- **No live data at run time.** Every input the estimator reads is a static
+  file; it opens no network connection and a verdict is only as fresh as the
+  files behind it. The `bvlos_sim/scripts/fetch_*` helpers do pull real data —
+  SRTM terrain, Open-Meteo wind, OpenStreetMap and openAIP airspace, Overpass
+  obstacles and landing zones — but they run at authoring time and write assets
+  you commit, recording source, URL, licence, bounding box, and fetch timestamp
+  in each file's provenance metadata. NOTAM feeds, UTM/U-space, Remote ID, and
+  traffic integrations do not exist in either form (tickets 058, 070, 071).
 - **ArduPilot-first ecosystem.** No PX4 SITL adapter (tickets 045, 046), no
   DJI wayline (WPML/KMZ) mission export, and flight-log ingestion reads
   ArduPilot DataFlash and PX4 ULog only — DJI/Autel/proprietary logs cannot
@@ -44,9 +50,13 @@ it is covered by golden-fixture and behavior tests (1600+ tests).
   extension point yet; track them in your ops process, not in the tool.
 - **Terrain is SRTM-only** — no coverage above ~60°N / below ~56°S.
 - **No REST API or web UI** — CLI and Python only (ticket 050).
-- **Not yet on PyPI.** The release workflow publishes from a version tag via
-  Trusted Publishing, but until the first tagged release lands, installation is
-  a git clone.
+- **Not yet on PyPI.** `pip install bvlos-sim` does not work: the project has
+  no PyPI presence at all (`https://pypi.org/pypi/bvlos-sim/json` returns 404).
+  Tags are not the blocker — `v0.32.0` and `v0.33.0` are both pushed. The
+  release workflow that publishes from a `v*` tag via Trusted Publishing landed
+  on 2026-07-24 and has not yet run, and Trusted Publishing still needs its
+  one-time publisher configuration on PyPI. Until a release actually publishes,
+  installation is a git clone.
 - **No bundled qualification corpus.** Ingestion, validation, and calibration
   are implemented — including phase energy coefficients fitted from observed
   `battery_current_a` × `battery_voltage_v` — but each team must supply and

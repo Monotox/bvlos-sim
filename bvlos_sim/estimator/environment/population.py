@@ -9,6 +9,36 @@ from pyproj import Geod
 from typing import Protocol
 
 
+# Metres per degree of latitude, and the floor this module puts under the
+# longitude cosine so a near-polar grid cannot report a zero-width cell.
+_METRES_PER_DEGREE_LAT = 111_320.0
+_MIN_LONGITUDE_SCALE = 0.1
+
+
+def grid_cell_extent_m(
+    *,
+    centre_lat: float,
+    step_lat_deg: float,
+    step_lon_deg: float,
+) -> tuple[float, float]:
+    """Return one grid cell's (north-south, east-west) extent in metres.
+
+    A lat/lon grid is not square on the ground: at latitude 52 a 0.01 degree
+    cell is 1113 m tall and 685 m wide. The east-west extent is evaluated at
+    the grid's centre latitude, which is the representative scale for the whole
+    grid, and matches what ``scripts/build_population_grid.py`` writes into
+    ``metadata.effective_resolution_m``.
+    """
+
+    north_south_m = abs(step_lat_deg) * _METRES_PER_DEGREE_LAT
+    east_west_m = (
+        abs(step_lon_deg)
+        * _METRES_PER_DEGREE_LAT
+        * max(math.cos(math.radians(centre_lat)), _MIN_LONGITUDE_SCALE)
+    )
+    return north_south_m, east_west_m
+
+
 def _finite_numeric_input(value: object, *, label: str) -> float:
     if isinstance(value, bool) or not isinstance(value, int | float):
         raise ValueError(f"{label} must be a finite number, not a boolean")
@@ -294,5 +324,6 @@ __all__ = [
     "GridPopulationProvider",
     "PopulationEvidence",
     "PopulationProvider",
+    "grid_cell_extent_m",
     "population_provider_id",
 ]

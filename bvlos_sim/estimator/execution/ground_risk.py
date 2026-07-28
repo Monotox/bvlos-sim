@@ -80,7 +80,6 @@ def apply_grc_mitigations(
     mitigations: GroundRiskMitigations | None,
     *,
     sora_version: str,
-    controlled_ground_floor: int | None = None,
 ) -> GrcMitigationResult:
     """Return the intrinsic GRC, recording rejected mitigation credit.
 
@@ -90,6 +89,14 @@ def apply_grc_mitigations(
     the operational workflow. Instead of aborting, the evaluator fails closed:
     the final GRC stays at the intrinsic GRC and every applied declaration is
     recorded as ``credit_rejected_pending_annex_b``.
+
+    This used to accept a ``controlled_ground_floor`` argument that it deleted
+    unread. SORA 2.5 §4.3.4(f) only puts a floor under a *credited* mitigation
+    ladder, and no credit is granted here, so the argument could not affect any
+    result. It was removed rather than left as evidence that had been computed,
+    passed in, and dropped. ``GroundRiskEstimate`` still carries
+    ``controlled_ground_area_reference_igrc`` for the Annex B evaluator that
+    will need it.
     """
 
     if sora_version != DEFAULT_SORA_VERSION:
@@ -97,7 +104,6 @@ def apply_grc_mitigations(
         raise ValueError(
             f"unsupported SORA version {sora_version!r}; supported versions: {supported}"
         )
-    del controlled_ground_floor
     if mitigations is None:
         return GrcMitigationResult(final_grc=intrinsic_grc)
 
@@ -240,6 +246,7 @@ def compute_ground_risk(
     geod: Geod,
     max_segment_length_m: float | None,
     population_assessment_buffer_m: float = 0.0,
+    loiter_orbit_radius_m: float | None = None,
 ) -> tuple[GroundRiskEstimate | None, list[EstimatorWarning]]:
     if population_provider is None:
         return None, []
@@ -311,6 +318,7 @@ def compute_ground_risk(
             geod=geod,
             max_segment_length_m=max_segment_length_m,
             resolution_providers=(population_provider,),
+            loiter_orbit_radius_m=loiter_orbit_radius_m,
         )
     except (ValueError, SpatialSamplingError) as exc:
         leg = exc.leg if isinstance(exc, SpatialSamplingError) else None

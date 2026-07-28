@@ -18,7 +18,6 @@ from bvlos_sim.schemas import (
     LinkSystemConfig,
     ResourceSystemConfig,
     ScenarioPlan,
-    UsableCapacityPoint,
 )
 from bvlos_sim.schemas.mission import MissionAction, RouteItem
 from tests.helpers import (
@@ -321,7 +320,7 @@ def test_declaring_a_resource_system_does_not_void_capacity_derating() -> None:
 
     engine.py hands both gates to the resource path whenever any resource
     system is declared, and that path budgeted against the nameplate pack, so
-    declaring one silently voided usable_capacity_curve: an INFEASIBLE mission
+    declaring one silently voided the derating: an INFEASIBLE mission
     became SUCCESS with RTH reported feasible.
     """
 
@@ -341,10 +340,9 @@ def test_declaring_a_resource_system_does_not_void_capacity_derating() -> None:
         vehicle = make_vehicle()
         vehicle.energy.battery_capacity_wh = 170.0
         if derated:
-            vehicle.energy.usable_capacity_curve = [
-                UsableCapacityPoint(soc=0.0, usable_fraction=0.0),
-                UsableCapacityPoint(soc=1.0, usable_fraction=0.55),
-            ]
+            vehicle.energy = vehicle.energy.model_copy(
+                update={"usable_capacity_fraction": 0.55}
+            )
         if with_resource:
             vehicle.resource_systems = [
                 ResourceSystemConfig.model_validate(
@@ -354,11 +352,11 @@ def test_declaring_a_resource_system_does_not_void_capacity_derating() -> None:
         return try_estimate_mission_distance_time(mission, vehicle)
 
     # Derated: infeasible either way. Declaring the resource system must not
-    # buy back the 76.5 Wh the curve removed.
+    # buy back the 76.5 Wh the derating removed.
     assert run(with_resource=False, derated=True).status == EstimateStatus.INFEASIBLE
     assert run(with_resource=True, derated=True).status == EstimateStatus.INFEASIBLE
 
-    # Control: with no curve the same mission is feasible on both paths, so the
+    # Control: with no derating the same mission is feasible on both paths, so the
     # gate above is the derating and not a blanket tightening.
     assert run(with_resource=False, derated=False).status == EstimateStatus.SUCCESS
     assert run(with_resource=True, derated=False).status == EstimateStatus.SUCCESS

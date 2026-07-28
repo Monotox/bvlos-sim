@@ -1,3 +1,5 @@
+from datetime import datetime, timezone
+import inspect
 import json
 from pathlib import Path
 
@@ -13,19 +15,26 @@ from bvlos_sim.adapters.ground_risk_markdown import (
 )
 from bvlos_sim.estimator import (
     EstimateStatus,
+    EstimationOptions,
     FailureCode,
     WarningCode,
     estimate_mission_distance_time,
     try_estimate_mission_distance_time,
 )
-from bvlos_sim.estimator.environment.population import GridPopulationProvider
+from bvlos_sim.estimator.core.enums import FidelityMode
+from bvlos_sim.estimator.environment.population import (
+    GridPopulationProvider,
+    PopulationEvidence,
+)
 from bvlos_sim.estimator.execution.ground_risk import (
+    apply_grc_mitigations,
     compute_ground_risk,
     controlled_ground_area_igrc,
     intrinsic_ground_risk_class,
 )
 from bvlos_sim.schemas.vehicle import VehicleProfile
 from tests.helpers import (
+    make_fw_vehicle,
     make_mission,
     make_mission_payload,
     make_vehicle,
@@ -516,3 +525,121 @@ def test_centerline_ground_risk_does_not_satisfy_the_go_gate() -> None:
 
     assert "ground_risk_footprint" in centerline.missing_evidence
     assert "ground_risk_footprint" not in buffered.missing_evidence
+
+
+def test_loiter_orbit_population_is_read_around_the_orbit_not_at_its_centre() -> None:
+    """An 80 m orbit was assessed at a point 80 m from anywhere it flies.
+
+    SORA 2.5 Main Body §4.2.4 (p.35) requires the iGRC footprint to be "the
+    operational volume plus the ground risk buffer" and says "the segment with
+    the highest population density should be used". Sampling only the stored
+    orbit centre left the whole annulus out of the footprint, so a dense area
+    beside the orbit could not raise the filed iGRC.
+    """
+
+    orbit_radius_m = 80.0
+    buffer_m = 250.0
+    mission = make_mission()
+    mission.route = [mission.route[1], mission.route[2]]
+    vehicle = make_fw_vehicle()
+    vehicle.performance.turn_radius_m = orbit_radius_m
+    estimate = estimate_mission_distance_time(
+        mission,
+        vehicle,
+        options=EstimationOptions(fidelity=FidelityMode.V2),
+    )
+
+    step = 0.0005
+    origin_lat, origin_lon = 51.995, 3.99
+    values = [[12.0] * 71 for _ in range(41)]
+    # 334 m north of the orbit centre: outside the buffer around the centre,
+    # inside the buffer around the orbit's northern arc.
+    values[20][28] = 6_000.0
+    provider = GridPopulationProvider(
+        origin_lat=origin_lat,
+        origin_lon=origin_lon,
+        step_lat_deg=step,
+        step_lon_deg=step,
+        density_ppl_km2=values,
+        sora_evidence=PopulationEvidence(
+            source="test",
+            population_year=2026,
+            native_resolution_m=55.0,
+            effective_resolution_m=55.0,
+            authority_assessment_reference="TEST",
+            valid_from=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            valid_until=datetime(2026, 12, 31, tzinfo=timezone.utc),
+            transient_population_assessment_reference="TEST",
+            operational_footprint_assemblies_present=False,
+        ),
+    )
+
+    ground_risk, _ = compute_ground_risk(
+        estimate,
+        population_provider=provider,
+        characteristic_dimension_m=1.0,
+        max_speed_mps=25.0,
+        geod=Geod(ellps="WGS84"),
+        max_segment_length_m=10.0,
+        population_assessment_buffer_m=buffer_m,
+        loiter_orbit_radius_m=orbit_radius_m,
+    )
+
+    assert ground_risk is not None
+    dwell = ground_risk.legs[-1]
+    assert dwell.max_density_ppl_km2 == pytest.approx(6_000.0)
+    # 12 ppl/km2 is iGRC 3 for a 1 m / 25 m/s UA; 6000 ppl/km2 is iGRC 6.
+    assert dwell.igrc == 6
+    assert ground_risk.mission_igrc == 6
+
+
+def test_loiter_orbit_without_a_radius_fails_the_ground_risk_step() -> None:
+    """Ground risk must not fall back to the orbit centre when the radius is absent."""
+
+    mission = make_mission()
+    mission.route = [mission.route[1], mission.route[2]]
+    vehicle = make_fw_vehicle()
+    vehicle.performance.turn_radius_m = 80.0
+    estimate = estimate_mission_distance_time(
+        mission,
+        vehicle,
+        options=EstimationOptions(fidelity=FidelityMode.V2),
+    )
+
+    with pytest.raises(Exception) as exc_info:
+        compute_ground_risk(
+            estimate,
+            population_provider=_population_provider(12.0),
+            characteristic_dimension_m=1.0,
+            max_speed_mps=25.0,
+            geod=Geod(ellps="WGS84"),
+            max_segment_length_m=100.0,
+        )
+
+    assert "orbit radius is required" in str(exc_info.value)
+
+
+def test_controlled_ground_floor_is_not_a_hidden_input_to_the_grc_ladder() -> None:
+    """The floor was computed, passed in, and deleted unread.
+
+    SORA 2.5 §4.3.4(f) only floors a *credited* mitigation ladder, and this
+    evaluator grants no credit, so the argument could never change a result.
+    It was removed rather than left looking like evidence that was considered.
+    The reference iGRC itself stays on GroundRiskEstimate for the Annex B
+    evaluator that will need it.
+    """
+
+    parameters = inspect.signature(apply_grc_mitigations).parameters
+    assert "controlled_ground_floor" not in parameters
+
+    estimate = estimate_mission_distance_time(make_mission(), _vehicle_with_dimension())
+    ground_risk, _ = compute_ground_risk(
+        estimate,
+        population_provider=_population_provider(12.0),
+        characteristic_dimension_m=1.0,
+        max_speed_mps=25.0,
+        geod=Geod(ellps="WGS84"),
+        max_segment_length_m=100.0,
+    )
+    assert ground_risk is not None
+    assert ground_risk.controlled_ground_area_reference_igrc == 1

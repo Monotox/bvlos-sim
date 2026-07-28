@@ -1,12 +1,19 @@
 """Tests for SpatiotemporalWindProvider and wind grid adapter."""
 
+import math
+from pathlib import Path
+
 import pytest
 
 from bvlos_sim.estimator import (
     SpatiotemporalWindProvider,
     estimate_mission_distance_time,
 )
-from bvlos_sim.estimator.environment.wind import wind_provider_id
+from bvlos_sim.estimator.environment.wind import (
+    _ALTITUDE_BELOW_FLOOR_TOLERANCE_M,
+    WindCoverageUnavailable,
+    wind_provider_id,
+)
 from tests.helpers import make_mission, make_vehicle
 
 
@@ -141,21 +148,126 @@ def test_wind_interpolates_across_altitude() -> None:
     assert wind.wind_east_mps == pytest.approx(3.0)
 
 
-def test_wind_clamps_below_time_axis() -> None:
+@pytest.mark.parametrize(
+    ("lat", "lon", "altitude_m", "elapsed_s", "axis"),
+    [
+        (52.005, 4.005, 100.0, -100.0, "time_s"),
+        (52.005, 4.005, 100.0, 99999.0, "time_s"),
+        (53.0, 4.005, 100.0, 0.0, "lat"),
+        (52.005, 5.0, 100.0, 0.0, "lon"),
+        (52.005, 4.005, 99999.0, 0.0, "altitude_m"),
+    ],
+)
+def test_wind_outside_the_grid_fails_closed(
+    lat: float, lon: float, altitude_m: float, elapsed_s: float, axis: str
+) -> None:
+    """Clamping answered out-of-coverage queries with the nearest edge value.
+
+    A grid covering Kansas returned wind for a route over the Netherlands, so
+    the weather gate passed and the mission reported GO with no warnings.
+    Terrain and population already fail closed on the same question, and wind
+    is worse than either: energy, transit, divert and RTH all consume it before
+    the weather check runs.
+    """
     provider = _uniform_provider(east=5.0)
-    wind = provider.wind_at(52.005, 4.005, 100.0, -100.0)
+
+    with pytest.raises(WindCoverageUnavailable) as exc_info:
+        provider.wind_at(lat, lon, altitude_m, elapsed_s)
+
+    assert exc_info.value.axis == axis
+
+
+def test_wind_below_the_altitude_axis_still_clamps() -> None:
+    """The one axis that must not fail closed.
+
+    A forecast's lowest band is a height above ground, so takeoff, landing and
+    every ground state sit at or under altitude_m[0] by construction. Failing
+    closed there would reject every mission that leaves the ground.
+    """
+    provider = _uniform_provider(east=5.0)
+
+    wind = provider.wind_at(52.005, 4.005, -50.0, 0.0)
+
     assert wind.wind_east_mps == pytest.approx(5.0)
 
 
-def test_wind_clamps_above_time_axis() -> None:
+@pytest.mark.parametrize("depth_m", [0.0, 1.0, 179.9, _ALTITUDE_BELOW_FLOOR_TOLERANCE_M])
+def test_wind_within_the_below_floor_tolerance_clamps(depth_m: float) -> None:
+    """Everything the clamp's own justification covers stays covered.
+
+    The tolerance is the deepest a ground state inside a fetched box can
+    legitimately sit under altitude_m[0]: the axis floor is the highest ground
+    in the box plus the 10 m lowest AGL wind level, and fetch_wind refuses a box
+    with 170 m or more of relief, so 10 + 170 = 180 m.
+    """
     provider = _uniform_provider(east=5.0)
-    wind = provider.wind_at(52.005, 4.005, 100.0, 99999.0)
+
+    wind = provider.wind_at(52.005, 4.005, 0.0 - depth_m, 0.0)
+
     assert wind.wind_east_mps == pytest.approx(5.0)
 
 
-def test_wind_clamps_outside_lat_lon_bounds() -> None:
+def test_wind_far_below_the_altitude_axis_fails_closed() -> None:
+    """The clamp was unbounded, so a grid for other airspace answered anyway.
+
+    A grid whose bands are 3000-5000 m AMSL, applied to a route flying at
+    12-132 m AMSL, returned the 3000 m edge value for every query. The mission
+    printed ``Warnings NONE``, ``Status: GO`` and exited 0 on wind it had no
+    forecast for — the same failure the horizontal axes already fail closed on,
+    hiding behind the one axis that is allowed to clamp.
+    """
+    provider = SpatiotemporalWindProvider(
+        time_s=[0.0, 600.0],
+        altitude_m=[3000.0, 5000.0],
+        lat=[52.0, 52.01],
+        lon=[4.0, 4.01],
+        values=_uniform_values(),
+    )
+
+    with pytest.raises(WindCoverageUnavailable) as exc_info:
+        provider.wind_at(52.005, 4.005, 132.0, 0.0)
+
+    assert exc_info.value.axis == "altitude_m"
+    assert exc_info.value.lower == 3000.0
+
+
+def test_the_below_floor_tolerance_is_exclusive_at_its_edge() -> None:
+    """One metre past the documented allowance is out of coverage, not clamped."""
+    provider = _uniform_provider()
+    just_outside = 0.0 - _ALTITUDE_BELOW_FLOOR_TOLERANCE_M - 1.0
+
+    with pytest.raises(WindCoverageUnavailable):
+        provider.wind_at(52.005, 4.005, just_outside, 0.0)
+
+
+def test_shipped_wind_grids_still_cover_their_own_missions() -> None:
+    """The bound must not reject an asset this repository ships.
+
+    Both shipped grids are fetched for their mission's own site, so their axis
+    floor sits at or below the mission's ground: the alpine grid's floor is the
+    alpine home elevation exactly, and the pipeline grid's is 12 m below it.
+    """
+    from bvlos_sim.adapters.wind_grid import load_wind_grid
+
+    repo_root = Path(__file__).resolve().parents[1]
+    cases = (
+        (repo_root / "examples/real_world/assets/wind_grid.yaml", 47.05, 8.30, 450.0),
+        (repo_root / "examples/wind/pipeline_wind_grid.yaml", 52.0, 4.0, 12.0),
+    )
+
+    for grid_path, lat, lon, ground_amsl_m in cases:
+        provider, _document = load_wind_grid(grid_path)
+        wind = provider.wind_at(lat, lon, ground_amsl_m, 0.0)
+        assert math.isfinite(wind.wind_east_mps)
+        assert math.isfinite(wind.wind_north_mps)
+
+
+def test_a_query_exactly_on_an_axis_edge_is_inside_coverage() -> None:
+    """A grid fetched for the mission's own bounding box lands on its edges."""
     provider = _uniform_provider(east=2.0)
-    wind = provider.wind_at(53.0, 5.0, 100.0, 0.0)
+
+    wind = provider.wind_at(52.0, 4.0, 0.0, 0.0)
+
     assert wind.wind_east_mps == pytest.approx(2.0)
 
 

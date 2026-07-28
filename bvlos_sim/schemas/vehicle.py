@@ -7,8 +7,9 @@ simulator-specific performance values needed for feasibility checks.
 from dataclasses import dataclass
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
+from bvlos_sim.schemas.calibration import EnergyCalibrationEvidence, VerifiedCalibration
 from bvlos_sim.schemas.resource_link import ResourceSystemConfig
 from bvlos_sim.schemas.numeric import FiniteFloat
 from bvlos_sim.schemas.vehicle_capabilities import VehicleCapabilities
@@ -59,6 +60,11 @@ class VehicleProfile(BaseModel):
     """Top-level vehicle profile used by mission validation and simulation."""
 
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    # Runtime proof minted only by calibration trace verification. It is absent
+    # from model_dump(), so copying a serialized log_calibrated claim into YAML
+    # cannot reproduce the fact the estimator trusts.
+    _verified_calibration: VerifiedCalibration | None = PrivateAttr(default=None)
 
     vehicle_id: str = Field(
         min_length=1,
@@ -123,7 +129,17 @@ class VehicleProfile(BaseModel):
             "other than manufacturer_derived or log_calibrated — including "
             "omitting the field — raises ENERGY_MODEL_UNCALIBRATED, which "
             "blocks the operational GO verdict until the operator supplies a "
-            "calibration profile or acknowledges the code."
+            "calibration profile or acknowledges the code. A serialized "
+            "log_calibrated value remains only a claim: the estimator also "
+            "requires runtime proof reproduced from the calibration's source traces."
+        ),
+    )
+    energy_calibration: EnergyCalibrationEvidence | None = Field(
+        default=None,
+        description=(
+            "Identity of the calibration profile whose fitted energy "
+            "coefficients this vehicle carries. This serialized identity is an "
+            "audit record, not the runtime verification fact trusted by the estimator."
         ),
     )
     metadata: dict[str, Any] = Field(
@@ -142,10 +158,65 @@ class VehicleProfile(BaseModel):
 
         return self
 
+    @model_validator(mode="after")
+    def validate_calibration_claim_carries_evidence(self) -> "VehicleProfile":
+        """``log_calibrated`` and ``energy_calibration`` stand or fall together.
+
+        ``log_calibrated`` used to be one line an operator could type, and typing
+        it cleared ENERGY_MODEL_UNCALIBRATED on a vehicle whose power
+        coefficients were still the placeholders shipped with the example. The
+        status is a claim about where numbers came from, so the model refuses to
+        hold the claim without the artifact identity it refers to.
+
+        The rule lives inside the model rather than in a load-time hook because
+        VehicleProfile is round-tripped through model_dump/model_validate
+        elsewhere in the codebase (battery sizing re-validates a modified copy).
+        A rule enforced only at load would evaporate on the first round trip.
+
+        Neither direction is proof: an author can write both halves. The
+        estimator separately requires ``verified_calibration``, a private
+        runtime fact created only after trace refitting and never serialized.
+        """
+        calibrated = self.calibration_status is CalibrationStatus.LOG_CALIBRATED
+        if calibrated and self.energy_calibration is None:
+            raise ValueError(
+                "calibration_status log_calibrated requires energy_calibration, "
+                "which only an applied calibration profile writes. Fit one with "
+                "`bvlos-sim calibrate`, then pass it with `--calibration` and "
+                "its source traces with `--calibration-traces`; declare "
+                "manufacturer_derived if the coefficients come from published data"
+            )
+        if self.energy_calibration is not None and not calibrated:
+            declared = (
+                self.calibration_status.value
+                if self.calibration_status is not None
+                else "not declared"
+            )
+            raise ValueError(
+                "energy_calibration is present but calibration_status is "
+                f"{declared}; a vehicle carrying fitted energy coefficients is "
+                "log_calibrated"
+            )
+        return self
+
+    @property
+    def verified_calibration(self) -> VerifiedCalibration | None:
+        """Runtime trace/refit proof, deliberately absent from serialization."""
+        return self._verified_calibration
+
+    def _set_verified_calibration(self, verification: VerifiedCalibration) -> None:
+        """Attach proof after the calibration adapter has verified and applied it."""
+        self._verified_calibration = verification
+
+    def _copy_verified_calibration_from(self, other: "VehicleProfile") -> None:
+        """Preserve proof across a trusted copy that leaves fitted energy unchanged."""
+        self._verified_calibration = other._verified_calibration
+
 
 __all__ = [
     "AutopilotStack",
     "ControllerProfile",
+    "EnergyCalibrationEvidence",
     "EnergyModel",
     "FailsafeProfile",
     "MassProfile",

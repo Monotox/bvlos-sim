@@ -17,17 +17,21 @@ from bvlos_sim.adapters.version import tool_version
 from bvlos_sim.estimator import EstimateStatus, MissionEstimate
 from bvlos_sim.estimator.core.enums import FailureCode, WarningCode
 from bvlos_sim.estimator.core.results import EstimatorContextValue
+from bvlos_sim.schemas.calibration import (
+    CALIBRATION_PROFILE_SCHEMA_VERSION,
+    CalibrationLineage,
+)
 from bvlos_sim.schemas.mission import MISSION_SCHEMA_VERSION
 
-RESULT_ENVELOPE_SCHEMA_VERSION = "estimator-envelope.v10"
-VEHICLE_SCHEMA_VERSION = "vehicle.v5"
+RESULT_ENVELOPE_SCHEMA_VERSION = "estimator-envelope.v11"
+VEHICLE_SCHEMA_VERSION = "vehicle.v6"
 GEOFENCE_SCHEMA_VERSION = "geofence-geojson.v1"
 LANDING_ZONE_SCHEMA_VERSION = "landing-zone-geojson.v1"
 TERRAIN_SCHEMA_VERSION = "terrain-grid.v1"
 POPULATION_SCHEMA_VERSION = "population-grid.v2"
 WIND_GRID_SCHEMA_VERSION = "wind-grid.v1"
 OBSTACLE_SCHEMA_VERSION = "obstacle-geojson.v1"
-CALIBRATION_SCHEMA_VERSION = "calibration-profile.v1"
+CALIBRATION_SCHEMA_VERSION = CALIBRATION_PROFILE_SCHEMA_VERSION
 
 _ASSUMPTIONS = [
     "Estimator v1 is deterministic and uses no randomness.",
@@ -44,7 +48,7 @@ _ASSUMPTIONS = [
     "Static landing-zone reachability uses geodesic-aware Dubins distance when entry heading and vehicle turn radius are known, otherwise straight-line geodesic distance; divert energy integrates the active wind provider through a per-segment wind-triangle ground speed and adds the terminal vertical energy to the landing-surface altitude.",
     "Landing-zone v1 excludes terrain, obstacles, dynamic availability, suitability scoring, and comms dependency.",
     "Minimum terrain clearance is evaluated on airborne legs only; vertical-takeoff and landing-transit legs touch the landing surface by definition and are exempt. Obstacle clearance is still evaluated on every leg, including those two.",
-    "Energy feasibility is only as good as the vehicle's power coefficients. A vehicle declaring calibration_status placeholder_values, or declaring nothing, raises ENERGY_MODEL_UNCALIBRATED, which blocks the operational GO until the operator supplies a calibration profile or acknowledges the code.",
+    "Energy feasibility is only as good as the vehicle's power coefficients. placeholder_values, an omitted status, or a serialized log_calibrated claim without a matching runtime proof raises ENERGY_MODEL_UNCALIBRATED; manufacturer_derived raises the separate waivable ENERGY_MODEL_CALIBRATION_SELF_DECLARED attestation. Operational log_calibrated credit exists only when supplied normalized trace documents reproduce the profile's dataset id, source trace ids, and deterministic fitted parameter digest. The runtime proof is never serialized into a vehicle file; provenance.calibration_lineage records the trace document hashes and reproduced parameter digest. These hashes establish reproducibility and integrity, not that the logged flight actually occurred.",
     "Dynamic landing-zone availability is a scenario-only feature; availability changes are resolved deterministically against the scenario timeline and do not affect the estimate CLI.",
     "Divert route estimates use geodesic-aware Dubins path distance (bank-angle-constrained arc + straight sampled to target geometry boundary points) when entry heading and vehicle turn radius are known; otherwise straight-line geodesic distance. When a wind provider is configured, a wind-triangle correction is applied to the divert ground speed; without a wind provider, TAS is used and a DIVERT_ENERGY_TAS_ONLY warning is emitted.",
     "Monte Carlo uncertainty sampling uses a seeded pseudo-random number generator; results are reproducible for a given seed, sample count, and uncertainty parameters. Wind sampling overrides any mission wind provider with a ConstantWindProvider per sample.",
@@ -221,6 +225,12 @@ class Provenance(BaseModel):
 
     estimator_api: str
     inputs: dict[str, ProvenanceInput]
+    # ``inputs["calibration"]`` says which profile was applied. It cannot say
+    # whether that profile's numbers came from a flight, because the sha256 of a
+    # forged profile is just as stable as the sha256 of a fitted one. This says
+    # which check the run was able to make. ``null`` means no calibration was
+    # applied at all, which is a third state and not a weaker "not verified".
+    calibration_lineage: CalibrationLineage | None = None
 
 
 class DeterminismMetadata(BaseModel):
@@ -236,7 +246,7 @@ class DeterminismMetadata(BaseModel):
 class EstimatorResultEnvelope(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    schema_version: Literal["estimator-envelope.v10"]
+    schema_version: Literal["estimator-envelope.v11"]
     tool_version: str
     input_schema_versions: dict[str, str]
     status: EstimateStatus
@@ -263,6 +273,7 @@ class EnvelopeInputs:
     # not the run the base vehicle hash describes. Without this the two are
     # byte-identical in provenance.
     calibration: InputDocument | None = None
+    calibration_lineage: CalibrationLineage | None = None
 
 
 def _build_provenance(inputs: EnvelopeInputs) -> Provenance:
@@ -315,6 +326,7 @@ def _build_provenance(inputs: EnvelopeInputs) -> Provenance:
     return Provenance(
         estimator_api="estimator.try_estimate_mission_distance_time",
         inputs=provenance_inputs,
+        calibration_lineage=inputs.calibration_lineage,
     )
 
 

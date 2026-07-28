@@ -12,7 +12,7 @@ pinned to commit `6e37731eef65`).
 
 ```bash
 # build (compiles ArduCopter and ArduPlane; takes a while the first time)
-podman build -t bvlos-sitl sitl/
+podman build -f sitl/Containerfile -t bvlos-sitl sitl/
 
 # keep it alive with the primary MAVLink ports published
 podman run --rm -d --name bvlos-sitl -p 5760:5760 -p 5770:5770 \
@@ -32,7 +32,9 @@ podman exec bvlos-sitl nc -z 127.0.0.1 5760
 
 Ports: `5760`/`5770` primary MAVLink (copter/plane), `5762-5763`/`5772-5773`
 serial, `5501`/`5511` UDP sim sockets. Docker users: substitute `docker` for
-`podman` throughout.
+`podman` throughout. `sitl/` ships a `Containerfile` and no `Dockerfile`, which
+is why the build names it with `-f`: Podman would find it either way, `docker
+build` would not.
 
 ## Record evidence
 

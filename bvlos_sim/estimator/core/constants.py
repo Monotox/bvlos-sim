@@ -23,3 +23,19 @@ CRAB_ANGLE_WARNING_MARGIN = 0.9
 
 # Turn arcs smaller than this (degrees) are skipped as numerically negligible.
 MIN_TURN_ANGLE_DEG = 1.0
+
+# How far from the route a geofence zone or obstacle may sit and still count as
+# evidence about this mission. Deliberately a fixed data-locality scale rather
+# than anything derived from the vehicle: the radius used to be
+# battery_capacity_wh / cruise_power_w * cruise_speed_mps, so the operator whose
+# evidence was being audited set the auditor's threshold, and it failed in both
+# directions. Declaring cruise_power_w as 3 W widened the envelope to 19 440 km
+# and made Antarctic assets certify a Netherlands route; a 40 Wh pack narrowed
+# it to 5.76 km and rejected the demo mast 6.45 km away.
+#
+# 100 km sits above the reference vehicle's honest 88 km reach, so no real
+# mission tightens, and far below the 556 km and 15 378 km cases the coverage
+# warnings exist to catch. The sibling terrain and population coverage checks
+# already compare route geometry against the data's own extent with no vehicle
+# coefficient in the loop; this joins them.
+EVIDENCE_RELEVANCE_BUFFER_M = 100_000.0

@@ -1,5 +1,6 @@
 """Unit tests for the propagation/ subpackage helper modules."""
 
+import math
 import random
 
 import pytest
@@ -19,7 +20,13 @@ from bvlos_sim.estimator.execution.propagation.stats import (
     sample_positive_optional,
 )
 from bvlos_sim.estimator.execution.propagation.timeline import _geographic_mean
+from bvlos_sim.estimator.execution.propagator_ekf import (
+    _DEAD_RECKONING_DRIFT_M_PER_ROOT_S,
+    _DEG_PER_M,
+    EstimatedStateTracker,
+)
 from bvlos_sim.schemas.uncertainty import NormalDistribution, UniformDistribution
+from bvlos_sim.schemas.vehicle_sensors import GpsModel, SensorProfile
 
 
 # ---------------------------------------------------------------------------
@@ -299,3 +306,102 @@ def test_timeline_steps_non_multiple_appends_t_max() -> None:
 def test_timeline_steps_are_non_decreasing() -> None:
     steps = timeline_steps(10.3, 1.5)
     assert all(steps[i] <= steps[i + 1] for i in range(len(steps) - 1))
+
+
+# ---------------------------------------------------------------------------
+# propagator_ekf.py — process-noise units
+# ---------------------------------------------------------------------------
+
+
+def _unaided_tracker(accuracy_m: float) -> EstimatedStateTracker:
+    """A tracker whose GPS never produces a fix, so only drift moves it."""
+
+    return EstimatedStateTracker.initial(
+        true_lat=52.0,
+        true_lon=4.0,
+        battery_cap_wh=900.0,
+        sensors=SensorProfile(
+            gps=GpsModel(
+                horizontal_accuracy_m=accuracy_m,
+                availability=0.0,
+                fix_rate_hz=5.0,
+            )
+        ),
+    )
+
+
+def _drift_for(accuracy_m: float, *, seconds: float, dt_s: float) -> float:
+    """RMS unaided position error after `seconds`, over a fixed seed sweep."""
+
+    errors = []
+    for seed in range(120):
+        tracker = _unaided_tracker(accuracy_m)
+        rng = random.Random(seed)
+        for step_index in range(round(seconds / dt_s)):
+            tracker.step(
+                step_index=step_index,
+                dt_s=dt_s,
+                true_lat=52.0,
+                true_lon=4.0,
+                true_energy_consumed_since_last_wh=0.0,
+                rng=rng,
+            )
+        errors.append(tracker.position_error_m(52.0, 4.0))
+    return math.sqrt(sum(error * error for error in errors) / len(errors))
+
+
+def test_dead_reckoning_drift_is_independent_of_gps_measurement_noise() -> None:
+    """Process noise was taken from the measurement-noise parameter.
+
+    ``horizontal_accuracy_m`` is the receiver's 1-sigma fix noise and is the
+    filter's R. Using it as the prediction step's Q made the airframe's
+    dead-reckoning quality a property of the receiver: with ``availability=0``,
+    where no fix is ever produced and the parameter can have no physical effect
+    at all, raising it from 2.5 m to 50 m moved the 400 s unaided drift from
+    about 70 m RMS to about 1400 m RMS.
+    """
+
+    accurate = _drift_for(2.5, seconds=400.0, dt_s=1.0)
+    noisy = _drift_for(50.0, seconds=400.0, dt_s=1.0)
+
+    assert accurate == pytest.approx(noisy)
+    # And the drift is still a real process: the estimate does degrade unaided.
+    assert accurate > 0.0
+
+
+def test_dead_reckoning_drift_variance_is_a_rate_per_second() -> None:
+    """``P += q * dt_s`` only integrates a rate if q is a variance per second.
+
+    q was computed as ``(horizontal_accuracy_m * deg/m) ** 2``, a plain
+    variance in deg^2, so the "per_s" in its name was carried by an unwritten
+    one second. The invariant that catches it: covariance growth must be
+    proportional to elapsed time and independent of how that time is stepped.
+    """
+
+    long_step = _unaided_tracker(2.5)
+    short_steps = _unaided_tracker(2.5)
+    rng = random.Random(0)
+
+    long_step.step(
+        step_index=0,
+        dt_s=8.0,
+        true_lat=52.0,
+        true_lon=4.0,
+        true_energy_consumed_since_last_wh=0.0,
+        rng=rng,
+    )
+    for step_index in range(8):
+        short_steps.step(
+            step_index=step_index,
+            dt_s=1.0,
+            true_lat=52.0,
+            true_lon=4.0,
+            true_energy_consumed_since_last_wh=0.0,
+            rng=rng,
+        )
+
+    assert long_step.P_lat == pytest.approx(short_steps.P_lat)
+    initial_P = _unaided_tracker(2.5).P_lat
+    growth_deg2 = long_step.P_lat - initial_P
+    expected_rate_deg2_per_s = (_DEAD_RECKONING_DRIFT_M_PER_ROOT_S * _DEG_PER_M) ** 2
+    assert growth_deg2 == pytest.approx(expected_rate_deg2_per_s * 8.0)

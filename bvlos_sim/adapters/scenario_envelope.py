@@ -22,7 +22,7 @@ from bvlos_sim.estimator.core.scenario import (
     TimelinePoint,
 )
 
-SCENARIO_REPORT_SCHEMA_VERSION = "scenario-report.v3"
+SCENARIO_REPORT_SCHEMA_VERSION = "scenario-report.v4"
 SCENARIO_INPUT_SCHEMA_VERSION = "scenario.v1"
 
 
@@ -46,7 +46,7 @@ class ScenarioProvenance(BaseModel):
 class ScenarioResultEnvelope(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    schema_version: Literal["scenario-report.v3"]
+    schema_version: Literal["scenario-report.v4"]
     tool_version: str
     scenario_schema_version: Literal["scenario.v1"]
     scenario_id: str
@@ -80,6 +80,7 @@ def _build_provenance(
     population_document: InputDocument | None = None,
     obstacle_document: InputDocument | None = None,
     wind_grid_document: InputDocument | None = None,
+    calibration_document: InputDocument | None = None,
 ) -> ScenarioProvenance:
     inputs = {
         "scenario": _provenance_input(scenario_document),
@@ -93,6 +94,7 @@ def _build_provenance(
         "population": population_document,
         "obstacles": obstacle_document,
         "wind_grid": wind_grid_document,
+        "calibration": calibration_document,
     }
     inputs.update(
         {
@@ -215,6 +217,7 @@ def build_scenario_envelope(
     population_document: InputDocument | None = None,
     obstacle_document: InputDocument | None = None,
     wind_grid_document: InputDocument | None = None,
+    calibration_document: InputDocument | None = None,
 ) -> ScenarioResultEnvelope:
     """Build the canonical scenario result envelope from a completed run."""
     provenance = _build_provenance(
@@ -227,6 +230,7 @@ def build_scenario_envelope(
         population_document=population_document,
         obstacle_document=obstacle_document,
         wind_grid_document=wind_grid_document,
+        calibration_document=calibration_document,
     )
     return _base_envelope(
         scenario_id=result.scenario_id,

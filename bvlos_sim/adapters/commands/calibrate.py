@@ -6,7 +6,12 @@ import typer
 from pydantic import ValidationError
 
 import bvlos_sim.adapters.cli_contract as cli
-from bvlos_sim.adapters.calibration import CalibrationInput, fit_calibration_profile
+from bvlos_sim.adapters.calibration import (
+    CalibrationInput,
+    DuplicateCalibrationTraceError,
+    fit_calibration_profile,
+    require_unique_trace_ids,
+)
 from bvlos_sim.adapters.calibration_markdown import render_calibration_markdown
 from bvlos_sim.adapters.canonical_json import render_canonical_json
 from bvlos_sim.adapters.cli_support import (
@@ -28,6 +33,7 @@ def _run_calibrate_preflight(
     """Validate the base vehicle and each flight trace without fitting."""
     files = []
     text_lines = []
+    loaded_trace_ids: list[str] = []
 
     vehicle_check, _ = check_file(
         role="vehicle", path_str=vehicle.name, loader=lambda: load_vehicle(vehicle)
@@ -37,7 +43,7 @@ def _run_calibrate_preflight(
         text_lines.append(f"vehicle: {vehicle.name}: OK")
 
     for trace_path in traces:
-        trace_check, _ = check_file(
+        trace_check, trace_result = check_file(
             role="flight-trace",
             path_str=trace_path.name,
             loader=lambda p=trace_path: load_flight_trace(p),
@@ -45,6 +51,17 @@ def _run_calibrate_preflight(
         files.append(trace_check)
         if trace_check.ok:
             text_lines.append(f"flight-trace: {trace_path.name}: OK")
+            if trace_result is not None:
+                loaded_trace_ids.append(trace_result[0].trace_id)
+
+    if len(loaded_trace_ids) == len(traces):
+        uniqueness_check, _ = check_file(
+            role="calibration-dataset",
+            path_str="trace collection",
+            loader=lambda: require_unique_trace_ids(loaded_trace_ids),
+        )
+        if not uniqueness_check.ok:
+            files.append(uniqueness_check)
 
     emit_preflight(
         command="calibrate", files=files, as_json=as_json, text_ok_lines=text_lines
@@ -70,7 +87,7 @@ def calibrate(
     format: cli.DocumentOutputFormat = typer.Option(
         cli.DocumentOutputFormat.MARKDOWN,
         "--format",
-        help="Output format: markdown report, or json for the calibration-profile.v1 envelope.",
+        help="Output format: markdown report, or json for the calibration-profile.v2 envelope.",
     ),
     output: Path | None = typer.Option(
         None, "--output", "-o", help="Write output to file instead of stdout."
@@ -133,6 +150,12 @@ def calibrate(
         first = exc.errors()[0]
         cli._exit_with_cli_error(
             f"calibration_id: {first['msg']}",
+            command="calibrate",
+            code=cli.CliExitCode.INVALID_INPUT,
+        )
+    except DuplicateCalibrationTraceError as exc:
+        cli._exit_with_cli_error(
+            str(exc),
             command="calibrate",
             code=cli.CliExitCode.INVALID_INPUT,
         )

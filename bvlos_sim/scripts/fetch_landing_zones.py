@@ -16,15 +16,25 @@ except ImportError:
     import _overpass  # type: ignore[no-redef]  # executed as a script
 
 try:  # package import
-    from ._attribution import OPENSTREETMAP, print_attribution
+    from ._attribution import (
+        OPENSTREETMAP,
+        OPENSTREETMAP_LICENCE,
+        print_attribution,
+    )
+    from ._provenance import asset_metadata
 except ImportError:  # executed as a script
-    from _attribution import OPENSTREETMAP, print_attribution  # type: ignore[no-redef]
+    from _attribution import (  # type: ignore[no-redef]
+        OPENSTREETMAP,
+        OPENSTREETMAP_LICENCE,
+        print_attribution,
+    )
+    from _provenance import asset_metadata  # type: ignore[no-redef]
 
 _MISSING_REQUESTS = (
     "'requests' package not installed; run: pip install 'bvlos-sim[scripts]'"
 )
 
-_OVERPASS_URL = "https://overpass-api.de/api/interpreter"
+_OVERPASS_URL = _overpass.DEFAULT_URL
 
 
 def _object_dict(value: object) -> dict[str, object]:
@@ -34,7 +44,12 @@ def _object_dict(value: object) -> dict[str, object]:
 
 
 def _query(
-    lat_min: float, lat_max: float, lon_min: float, lon_max: float
+    lat_min: float,
+    lat_max: float,
+    lon_min: float,
+    lon_max: float,
+    *,
+    url: str | None = None,
 ) -> list[dict[str, object]]:
     if requests is None:
         raise RuntimeError(_MISSING_REQUESTS)
@@ -52,7 +67,10 @@ def _query(
         "User-Agent": "bvlos-sim/fetch_landing_zones (github.com/Monotox/bvlos-sim)"
     }
     resp = _overpass.post_with_retry(
-        _OVERPASS_URL, data={"data": query}, headers=headers, timeout=60
+        url or _overpass.default_endpoint(),
+        data={"data": query},
+        headers=headers,
+        timeout=60,
     )
     payload = _object_dict(resp.json())
     elements = payload.get("elements")
@@ -89,6 +107,16 @@ def main() -> None:
     parser.add_argument("lon_min", type=float)
     parser.add_argument("lon_max", type=float)
     parser.add_argument("--output", default="landing_zones.geojson", metavar="PATH")
+    parser.add_argument(
+        "--overpass-url",
+        default=None,
+        metavar="URL",
+        help=(
+            "Overpass endpoint to query; use a self-hosted or commercial "
+            f"instance instead of the public one. Defaults to "
+            f"${_overpass.ENDPOINT_ENV_VAR}, then {_overpass.DEFAULT_URL}"
+        ),
+    )
     args = parser.parse_args()
 
     if requests is None:
@@ -105,13 +133,33 @@ def main() -> None:
         f"lon [{args.lon_min}, {args.lon_max}] …"
     )
 
+    endpoint = args.overpass_url or _overpass.default_endpoint()
     try:
-        elements = _query(args.lat_min, args.lat_max, args.lon_min, args.lon_max)
+        elements = _query(
+            args.lat_min, args.lat_max, args.lon_min, args.lon_max, url=endpoint
+        )
     except _overpass.OverpassError as exc:
         sys.exit(f"Error: {exc}")
     features = [f for e in elements if (f := _to_feature(e)) is not None]
 
-    geojson = {"type": "FeatureCollection", "features": features}
+    geojson = {
+        "type": "FeatureCollection",
+        "metadata": asset_metadata(
+            source="OpenStreetMap via Overpass",
+            source_url=endpoint,
+            licence=OPENSTREETMAP_LICENCE,
+            extra={
+                "bbox": {
+                    "lat_min": args.lat_min,
+                    "lat_max": args.lat_max,
+                    "lon_min": args.lon_min,
+                    "lon_max": args.lon_max,
+                },
+                "query": "aeroway=helipad|aerodrome nodes, aeroway=runway ways",
+            },
+        ),
+        "features": features,
+    }
 
     out = Path(args.output)
     out.parent.mkdir(parents=True, exist_ok=True)

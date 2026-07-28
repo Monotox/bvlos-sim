@@ -156,7 +156,7 @@ def test_envelope_rejects_wrong_contract_version() -> None:
 
     envelope = _build_envelope_for("passed")
     payload = json.loads(render_scenario_envelope_json(envelope))
-    payload["schema_version"] = "scenario-report.v2"
+    payload["schema_version"] = "scenario-report.v3"
 
     with pytest.raises(ValidationError):
         ScenarioResultEnvelope.model_validate(payload)

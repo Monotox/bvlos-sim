@@ -1,6 +1,10 @@
 # Ticket Backlog
 
-**63 implemented · 15 planned · 1272 tests passing**
+**69 implemented · 17 planned · 86 tickets · 2200 tests**
+
+Counts are the files in this directory. Verify them:
+`ls docs/tickets/*.md | grep -v README | wc -l` and
+`uv run pytest --collect-only -q | tail -1`.
 
 This directory tracks every capability from idea to implementation. Completed
 tickets are kept as historical records. Open tickets describe what to build
@@ -12,21 +16,21 @@ next and why.
 
 | Area | Tickets | Ships as |
 |---|---|---|
-| Core schemas & CLI | 001–003 | `estimate`, JSON envelopes, golden fixtures, public API |
-| Energy & feasibility | 010–012, 061, 063, 097, 099 | Energy budget, mass/density/SoC energy fidelity, geofence (2D + altitude bounds), landing-zone reachability, RTH reserve timeline with opt-in feasibility gate |
+| Core schemas & CLI | 001–003, 090, 103 | `estimate`, JSON envelopes, golden fixtures, public API, `migrate` schema upgrades, the per-command exit-code contract |
+| Energy & feasibility | 010–012, 061, 063, 097, 099, 110 | Energy budget, mass/density/SoC energy fidelity, scalar `usable_capacity_fraction` derating, geofence (2D + altitude bounds), landing-zone reachability, RTH reserve timeline with opt-in feasibility gate |
 | Scenario runner | 020–021, 069 | Lost-link policies, per-event contingency overrides, contingency events, assertions |
-| Route physics | 030–039, 100 | Fidelity v2, layered/spatiotemporal wind, terrain alt, Dubins divert, obstacle and terrain clearance |
+| Route physics | 030–039, 044, 100 | Fidelity v2, layered/spatiotemporal wind, terrain alt, geodesic Dubins divert, obstacle and terrain clearance |
 | SITL (ArduPilot) | 040–043 | `sitl` command, MAVLink upload, telemetry recording, `compare` |
 | Stochastic propagation | 047–049, 086 | `propagate` command, twin-state EKF, closed-loop tracking controller; split into `propagation/` subpackage |
 | Output formats | 055, 057, 072–075 | GeoJSON/KML exports, `summary`, `checklist`, `profile`, `sensitivity`, `size-battery` |
-| Batch, import & export | 060, 085, 091 | `batch` command, `convert` QGC importer with `--vehicle-profile`, `--format csv`, `export` mission→QGC `.plan` writer |
+| Batch, import & export | 060, 064, 085, 091 | `batch` command with estimate/scenario/propagate run types, `convert` QGC importer with `--vehicle-profile`, `--format csv`, `export` mission→QGC `.plan` writer |
 | Real-world data | 052–053, 056, 059 | Fetch scripts, community vehicle profiles, infeasible Alpine demo |
 | Regulatory pre-assessment | 094–095 | SORA Ground Risk Class (iGRC), Air Risk Class, and GRC×ARC→SAIL with applicable OSOs via the `sora` command |
 | Weather & GO/NO-GO | 092–093 | Enforced `max_wind_mps`/`max_crosswind_mps` weather minimums with a checklist Weather-limits row; time-varying geofence activation windows |
-| Correctness fixes | 062, 065 | Wind-triangle divert correction, stochastic spatial infeasibility tracking |
+| Correctness fixes | 062, 065, 109 | Wind-triangle divert correction, stochastic spatial infeasibility tracking, `WIND_COVERAGE_MISSING` so an out-of-coverage wind query is missing evidence instead of a silently clamped value |
 | Documentation | 096 | MkDocs Material site published to GitHub Pages, auto-built from `main` |
 | Release tooling | 098 | `bump` command (semver bump + changelog roll + `--check` drift guard); version-agnostic golden fixtures |
-| Calibration & validation | 080, 081, 082, 083 | `flight-trace.v1` ingestion, `phase-segments.v1` segmentation, `validation-report.v2` predicted-vs-observed metrics and acceptance gate via the `validate` command, `calibration-profile.v1` parameter fitting via the `calibrate` command |
+| Calibration & validation | 080–083, 102 | `flight-trace.v1` ingestion (incl. binary `.bin`/ULog), `phase-segments.v1` segmentation, `validation-report.v2` predicted-vs-observed metrics and acceptance gate via the `validate` command, `calibration-profile.v2` parameter fitting via the `calibrate` command |
 
 Full feature list: [`docs/tickets/README.md` implemented section](#implemented-tickets) · Test coverage: `uv run pytest`
 
@@ -42,7 +46,6 @@ Items are ordered by impact. Pick one, read its ticket file, open a PR.
 |---|---|---|
 | 088 | [Performance benchmarks](./088-performance-benchmarking-and-regression-gates.md) | `pytest-benchmark` suite + CI regression gates (no production code changes) |
 | 089 | [Preflight report command](./089-preflight-report-command.md) | Single `preflight` command combining estimate + scenario + Monte Carlo into one operator briefing |
-| 090 | [Schema migration tooling](./090-schema-version-migration-tooling.md) | `bvlos-sim migrate` command to auto-upgrade YAML files when schema versions bump |
 
 ### Backend integration readiness
 
@@ -51,9 +54,16 @@ long-running service (the Mission Control web backend) as a one-process-per-job
 subprocess. None blocks single-shot CLI use; each sharpens the contract a queue
 worker depends on.
 
-This track is complete: contract-version discovery (105), machine-readable run
-progress (106), and the machine-readable preflight validation envelope (107) are
-all implemented — see the full list below.
+This track is complete: the per-command exit-code contract (103), atomic output
+writes and clean cancellation (104), contract-version discovery (105),
+machine-readable run progress (106), and the machine-readable preflight
+validation envelope (107) are all implemented — see the full list below.
+
+### Model fidelity gaps
+
+| # | Ticket | What it adds |
+|---|---|---|
+| 108 | [Terrain-aware contingency paths](./108-terrain-aware-contingency-paths.md) | Make RTH and divert paths obey the same terrain, obstacle, and geofence evidence the planned route already obeys; today they are energy-only. Deferred because closing it changes the meaning of `rth_is_feasible` and every divert verdict |
 
 ### Output & visualisation gaps
 
@@ -121,9 +131,9 @@ what tests are expected.
 
 Every new ticket must compose through the existing surfaces:
 
-- YAML schemas: `mission.v7`, `vehicle.v4`, `scenario.v1`, `uncertainty.v2`, `stochastic.v2`, `batch.v1`
+- YAML schemas: `mission.v7`, `vehicle.v6`, `scenario.v1`, `uncertainty.v2`, `stochastic.v2`, `batch.v1` — `bvlos-sim schema-versions` prints the authoritative set
 - Examples: `examples/missions/`, `examples/vehicles/`, `examples/scenarios/`
-- CLI commands: `estimate`, `scenario`, `sample`, `propagate`, `batch`, `convert`, `export`, `sitl`, `compare`, `size-battery`, `sora`
+- CLI commands: `estimate`, `scenario`, `sample`, `propagate`, `batch`, `convert`, `export`, `migrate`, `sitl`, `compare`, `verify`, `size-battery`, `sora`, `ingest-log`, `validate`, `calibrate`, `bump`, `schema-versions`
 - Output contracts: canonical JSON envelopes, Markdown reports, golden fixtures
 - Public Python API: `estimator.try_estimate_mission_distance_time`, `estimator.run_scenario`, `estimator.execution.monte_carlo.run_monte_carlo`
 
@@ -133,7 +143,7 @@ New capabilities should work *with* existing pieces, not alongside them in isola
 
 ## Implemented tickets
 
-### Full list (78 tickets)
+### Full list (69 tickets)
 
 1. [001](./001-estimator-cli-and-envelope.md) Estimator CLI and envelope
 2. [002](./002-versioning-and-golden-fixtures.md) Versioning and golden fixtures
@@ -197,3 +207,10 @@ New capabilities should work *with* existing pieces, not alongside them in isola
 60. [105](./105-contract-version-discovery-command.md) Contract-version discovery command
 61. [106](./106-machine-readable-run-progress.md) Machine-readable run progress
 62. [107](./107-machine-readable-preflight-report.md) Machine-readable preflight validation report
+63. [044](./044-geodesic-dubins-divert.md) Geodesic Dubins divert path
+64. [064](./064-batch-scenario-and-propagate.md) Batch scenario and batch propagate modes
+65. [090](./090-schema-version-migration-tooling.md) Schema-version migration tooling (`migrate`, `mission.v6` → `mission.v7`)
+66. [102](./102-binary-flight-log-ingestion.md) Binary flight-log ingestion (`.bin`, ULog)
+67. [103](./103-backend-cli-exit-code-contract.md) Backend-facing CLI exit-code contract
+68. [109](./109-wind-coverage-fails-closed.md) Wind coverage fails closed (`WIND_COVERAGE_MISSING`)
+69. [110](./110-usable-capacity-curve-is-a-scalar.md) `usable_capacity_curve` replaced by scalar `usable_capacity_fraction`

@@ -124,7 +124,6 @@ from bvlos_sim.schemas.phase_segment import (
     SegmentationMetadata,
     TracePhase,
 )
-from bvlos_sim.schemas.vehicle_energy import UsableCapacityPoint
 from bvlos_sim.schemas.calibration import (
     CALIBRATION_PROFILE_SCHEMA_VERSION,
     CalibratedParameter,
@@ -250,7 +249,6 @@ __all__ = [
     "PhaseSegmentResult",
     "SegmentationMetadata",
     "TracePhase",
-    "UsableCapacityPoint",
     "CALIBRATION_PROFILE_SCHEMA_VERSION",
     "CalibratedParameter",
     "CalibratedParameterName",

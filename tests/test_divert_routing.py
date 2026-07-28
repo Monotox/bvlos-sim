@@ -11,6 +11,7 @@ from bvlos_sim.estimator.core.results import EnergyEstimate, EnergyLegEstimate
 from bvlos_sim.estimator.environment.wind import ConstantWindProvider
 from bvlos_sim.estimator.execution.divert import compute_divert_estimate
 from bvlos_sim.estimator.execution.scenario import run_scenario
+from bvlos_sim.estimator.math.dubins import geodesic_dubins_path_lengths
 from bvlos_sim.schemas.scenario import ScenarioPlan
 from tests.helpers import make_mission, make_vehicle
 
@@ -770,9 +771,11 @@ def test_divert_energy_includes_the_terminal_descent() -> None:
     transit_only_wh = (
         make_vehicle().energy.cruise_power_w * result.time_s / 3600.0
     )
-    # 400 m of descent at 2 m/s on 450 W is ~25 Wh on top of the transit.
+    # The fixture is a VTOL declaring no descent_power_w, so the descent is
+    # billed at hover power: 400 m at 2 m/s on 1200 W is ~66.7 Wh on top of
+    # the transit. Billing it at cruise understated the manoeuvre by 41.7 Wh.
     assert result.energy_wh > transit_only_wh
-    assert result.energy_wh == pytest.approx(transit_only_wh + 25.0, abs=1.0)
+    assert result.energy_wh == pytest.approx(transit_only_wh + 66.7, abs=1.0)
 
 
 def test_divert_rejects_a_crab_angle_the_vehicle_cannot_hold() -> None:
@@ -960,3 +963,167 @@ def test_divert_track_bearing_is_taken_to_the_ground_nearest_point() -> None:
     assert result.time_s == pytest.approx(
         result.distance_m / (cruise_speed_mps - headwind_mps), rel=1e-3
     )
+
+
+def _derated_energy(
+    *,
+    battery_capacity_wh: float = 900.0,
+    usable_fraction: float = 0.70,
+    reserve_percent: float = 25.0,
+) -> EnergyEstimate:
+    """An EnergyEstimate whose deliverable capacity is below its nameplate."""
+
+    deliverable_wh = battery_capacity_wh * usable_fraction
+    reserve_threshold_wh = battery_capacity_wh * reserve_percent / 100.0
+    return EnergyEstimate(
+        is_feasible=True,
+        total_energy_wh=0.0,
+        battery_capacity_wh=battery_capacity_wh,
+        usable_energy_wh=deliverable_wh - reserve_threshold_wh,
+        reserve_threshold_percent=reserve_percent,
+        reserve_threshold_wh=reserve_threshold_wh,
+        reserve_at_landing_wh=deliverable_wh,
+        reserve_at_landing_percent=100.0,
+        legs=[],
+    )
+
+
+def test_divert_reserve_percent_is_a_share_of_the_deliverable_capacity() -> None:
+    """The percentage divided a derated numerator by the nameplate capacity.
+
+    reserve_after_divert_wh counts down from deliverable_capacity_wh, so
+    dividing it by battery_capacity_wh produced a third convention that
+    matched neither the reserve gate beside it nor the landing reserve the
+    energy result reports. On a 900 Wh pack at usable_capacity_fraction 0.70
+    it understated every divert margin by the derating: a full pack with the
+    whole divert still to fly reported 70 %, not 100 %.
+    """
+
+    energy = _derated_energy()
+    zone = _point_zone("lz", lat=52.010, lon=4.010)
+
+    result = compute_divert_estimate(
+        action_lat=52.000,
+        action_lon=4.000,
+        action_at_timeline_index=0,
+        target_zone_id="lz",
+        landing_zones=[zone],
+        energy=energy,
+        mission=make_mission(),
+        vehicle=make_vehicle(),
+        action_altitude_amsl_m=120.0,
+    )
+
+    assert energy.deliverable_capacity_wh == pytest.approx(630.0)
+    assert result.energy_remaining_at_action_wh == pytest.approx(630.0)
+    assert result.reserve_after_divert_percent == pytest.approx(
+        result.reserve_after_divert_wh / energy.deliverable_capacity_wh * 100.0
+    )
+    # The nameplate denominator would have reported a materially lower figure.
+    assert result.reserve_after_divert_percent > (
+        result.reserve_after_divert_wh / energy.battery_capacity_wh * 100.0
+    )
+
+
+def test_unavailable_divert_reserve_percent_uses_the_same_denominator() -> None:
+    """The no-estimate path carried the nameplate denominator too."""
+
+    energy = _derated_energy()
+
+    result = compute_divert_estimate(
+        action_lat=52.000,
+        action_lon=4.000,
+        action_at_timeline_index=0,
+        target_zone_id="missing",
+        landing_zones=[],
+        energy=energy,
+        mission=make_mission(),
+        vehicle=make_vehicle(),
+    )
+
+    assert result.is_feasible is False
+    assert result.reserve_after_divert_wh == pytest.approx(630.0)
+    assert result.reserve_after_divert_percent == pytest.approx(100.0)
+
+
+# ---------------------------------------------------------------------------
+# Sustained-bank load factor on the divert entry arc
+# ---------------------------------------------------------------------------
+
+
+def test_divert_arc_pays_the_load_factor_the_straight_run_does_not() -> None:
+    """A divert flies its entry arc at turn_radius_m, not wings level.
+
+    ``_load_factor_power_multiplier`` gates on ``leg.phase`` and a divert
+    segment is never a ``LegEstimate``, so a mission TURN_ARC leg paid the
+    n**2 surcharge while the divert -- a contingency budget -- did not. Only
+    the arc pays: the straight run to the zone stays at flat cruise power.
+    """
+
+    vehicle = make_vehicle()
+    result = _high_divert(entry_heading_deg=180.0)
+
+    lengths = geodesic_dubins_path_lengths(
+        Geod(ellps="WGS84"),
+        start_lat=52.0,
+        start_lon=4.0,
+        heading_deg=180.0,
+        target_lat=52.01,
+        target_lon=4.0,
+        turn_radius_m=vehicle.performance.turn_radius_m,
+    )
+    assert lengths.arc_length_m > 0.0
+    assert result.distance_m == pytest.approx(lengths.total_length_m)
+
+    tan_bank = vehicle.performance.cruise_speed_mps**2 / (
+        9.80665 * vehicle.performance.turn_radius_m
+    )
+    multiplier = 1.0 + tan_bank**2
+    groundspeed_mps = vehicle.performance.cruise_speed_mps
+    billed_transit_wh = (
+        vehicle.energy.cruise_power_w
+        * (lengths.straight_length_m + lengths.arc_length_m * multiplier)
+        / groundspeed_mps
+        / 3600.0
+    )
+    flat_transit_wh = (
+        vehicle.energy.cruise_power_w * result.time_s / 3600.0
+    )
+    descent_wh = (
+        vehicle.energy.hover_power_w * ((412.0 - 12.0) / 2.0) / 3600.0
+    )
+
+    assert result.energy_wh == pytest.approx(billed_transit_wh + descent_wh)
+    assert result.energy_wh > flat_transit_wh + descent_wh
+    # The bank costs power, not seconds: reported time is still the true one.
+    assert result.time_s == pytest.approx(result.distance_m / groundspeed_mps)
+
+
+def test_divert_without_a_turn_radius_is_still_billed_flat() -> None:
+    """No arc, no surcharge: the straight portion is never over-charged."""
+
+    vehicle = make_vehicle()
+    vehicle.performance.turn_radius_m = None
+    zone = LandingZone.model_validate(
+        {
+            "id": "lz",
+            "altitude_amsl_m": 12.0,
+            "geometry": {"points": [{"lat": 52.01, "lon": 4.0}]},
+        }
+    )
+    result = compute_divert_estimate(
+        action_lat=52.0,
+        action_lon=4.0,
+        action_at_timeline_index=0,
+        target_zone_id="lz",
+        landing_zones=[zone],
+        energy=_divert_energy(),
+        mission=make_mission(),
+        vehicle=vehicle,
+        entry_heading_deg=180.0,
+        action_altitude_amsl_m=412.0,
+    )
+
+    transit_wh = vehicle.energy.cruise_power_w * result.time_s / 3600.0
+    descent_wh = vehicle.energy.hover_power_w * ((412.0 - 12.0) / 2.0) / 3600.0
+    assert result.energy_wh == pytest.approx(transit_wh + descent_wh)

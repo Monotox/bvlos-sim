@@ -221,8 +221,20 @@ def render_sora_markdown_for_assessment(assessment: SoraAssessment) -> str:
         "",
         (
             "**INCOMPLETE SORA — this report identifies risk and assurance "
-            "requirements only. Annex E containment and OSO compliance are NOT "
-            "ASSESSED.**"
+            "requirements only. Annex E containment, OSO compliance, and "
+            "airspace currency are NOT ASSESSED.**"
+        ),
+        "",
+        (
+            "No NOTAM, TFR, UAS geo-zone or other dynamic-airspace source is "
+            "consulted anywhere in this tool, and no check is made that the "
+            "declared airspace still describes the airspace on the day of "
+            "flight. SORA 2.5 §4.6.4(b) (p.46) warns that \"Local "
+            "circumstances could invalidate the aircraft density assumptions "
+            "of the SORA, for example with special events.\" A loaded static "
+            "geofence label can refute the declared worst case only when its "
+            "explicit altitude/time scope overlaps the modeled volume and it "
+            "implies a higher ARC; it cannot establish day-of-flight currency."
         ),
         "",
         (
@@ -251,6 +263,13 @@ def render_sora_markdown_for_assessment(assessment: SoraAssessment) -> str:
             f"{assessment.ground_risk_footprint.maximum_height_agl_m:.1f} m AGL"
         ),
         (
+            "Maximum height terrain check:          lowest terrain anywhere in "
+            f"the {assessment.ground_risk_footprint.total_buffer_m:.1f} m "
+            "footprint corridor (the supplied elevation grid only; vegetation, "
+            "structures and obstacles are not terrain, and terrain outside the "
+            "declared footprint is not sampled)"
+        ),
+        (
             "Whole-volume airspace assessment:      "
             f"{assessment.operational_and_contingency_volume_assessment_reference}"
         ),
@@ -265,6 +284,16 @@ def render_sora_markdown_for_assessment(assessment: SoraAssessment) -> str:
         lines.append(
             f"ARC rationale:                       {assessment.air_risk_rationale}"
         )
+    lines.append(
+        "ARC input provenance:                airspace class is a single "
+        "OPERATOR-DECLARED worst-case value; a loaded keep-out label can refute "
+        "it only when explicit altitude/time scope makes it relevant and it "
+        "implies a higher ARC. A match, equal/lower-risk label, or absence cannot "
+        "verify exclusivity, completeness, or currency because SORA 2.5 permits "
+        "multiple classifications across the operational volume. The "
+        "aerodrome/heliport and urban-air-volume declarations remain unverified; "
+        "ground-population density does not verify airspace urbanity"
+    )
     if assessment.tactical_mitigation_requirement is not None:
         lines.append(
             "TMPR required robustness:            "

@@ -4,6 +4,14 @@ The transit estimator historically represented a turn arc as a zero-displacement
 leg at its waypoint.  Risk checks cannot treat that representation as a point:
 this module reconstructs the circular fillet from its adjacent tracks and also
 trims the adjacent straight samples to the arc tangent points.
+
+A fixed-wing circular loiter is stored the same way -- a zero-displacement leg
+at the orbit centre carrying the flown arc length in ``path_distance_m`` -- and
+gets the same treatment: its orbit ground track is reconstructed rather than
+collapsed to the centre point.  The orbit radius is a vehicle property
+(``performance.turn_radius_m``) that the stored leg does not carry, so the
+caller must supply it; a leg whose footprint cannot be established is refused
+instead of being reported as its centre.
 """
 
 import bisect
@@ -21,6 +29,11 @@ _DEFAULT_SAFETY_SPACING_M = 50.0
 _MIN_SUPPORTED_SPACING_M = 0.01
 _POSITION_TOLERANCE_M = 0.01
 _ANGLE_TOLERANCE_DEG = 1e-6
+# Floor on the vertices used to inscribe an orbit, so a small orbit is never
+# reduced to a degenerate polygon.  The inscribed chord's sagitta is below half
+# the chord for every polygon of three or more sides, so the half-gap dilation
+# applied downstream already covers the inscription error at this floor.
+_MIN_ORBIT_VERTICES = 8
 
 
 class SamplingResolutionProvider(Protocol):
@@ -112,12 +125,18 @@ def route_leg_samples(
     max_segment_length_m: float | None,
     resolution_providers: Sequence[object] = (),
     hazard_footprint_m: float | None = None,
+    loiter_orbit_radius_m: float | None = None,
 ) -> list[list[SpatialSample]]:
     """Sample every leg, including endpoints and reconstructed turn arcs.
 
     ``max_segment_length_m`` remains an upper bound when supplied.  Omitting it
     no longer collapses a whole leg to one midpoint: a conservative default is
     combined with provider grid resolution and known hazard footprint sizes.
+
+    ``loiter_orbit_radius_m`` is the constant orbit radius a fixed-wing loiter
+    dwell is flown at (``vehicle.performance.turn_radius_m``).  It is required
+    whenever the legs contain such an orbit, because the stored leg records only
+    the orbit centre and the flown arc length.
     """
 
     spacing_m = _sampling_spacing_m(
@@ -147,6 +166,16 @@ def route_leg_samples(
         turn = turns.get(index)
         if turn is not None:
             sampled.append(_sample_turn(turn, geod=geod, spacing_m=spacing_m))
+            continue
+        if _is_orbiting_loiter(leg, geod=geod):
+            sampled.append(
+                _sample_loiter_orbit(
+                    leg,
+                    orbit_radius_m=loiter_orbit_radius_m,
+                    geod=geod,
+                    spacing_m=spacing_m,
+                )
+            )
             continue
 
         start_lat, start_lon = leg.start_lat, leg.start_lon
@@ -472,6 +501,96 @@ def _sample_turn(
                 lat=lat,
                 lon=lon,
                 altitude_amsl_m=_interpolate_altitude(turn.leg, fraction),
+            )
+        )
+    return samples
+
+
+def _is_orbiting_loiter(leg: LegEstimate, *, geod: Geod) -> bool:
+    """Report whether a leg is a circular loiter stored at its orbit centre.
+
+    A station-keep (hover) dwell holds one position and records
+    ``path_distance_m == 0``; a fixed-wing dwell orbits and records the flown
+    arc length.  Only the latter has a ground track to reconstruct.
+    """
+
+    if leg.phase != LegPhase.LOITER_DWELL or leg.path_coordinates is not None:
+        return False
+    if leg.path_distance_m <= _POSITION_TOLERANCE_M:
+        return False
+    _, _, displacement_m = geod.inv(
+        leg.start_lon,
+        leg.start_lat,
+        leg.end_lon,
+        leg.end_lat,
+    )
+    return abs(float(displacement_m)) <= _POSITION_TOLERANCE_M
+
+
+def _sample_loiter_orbit(
+    leg: LegEstimate,
+    *,
+    orbit_radius_m: float | None,
+    geod: Geod,
+    spacing_m: float,
+) -> list[SpatialSample]:
+    """Sample the ground track of a constant-radius loiter orbit.
+
+    The stored leg is the orbit centre, so sampling it alone assesses a point
+    where the aircraft never flies and omits everything out to the orbit radius.
+    SORA 2.5 Main Body §4.2.4 (p.35) requires the iGRC footprint to be "the
+    operational volume plus the ground risk buffer" and states that "the segment
+    with the highest population density should be used", which the centre alone
+    cannot establish.
+
+    The orbit centre stays in the sample set so that the assessed area is a
+    superset of the centre-only area this replaced: no consumer of these samples
+    can become less conservative than it was.
+    """
+
+    if orbit_radius_m is None:
+        raise SpatialSamplingError(
+            "circular loiter orbit radius is required to sample the orbit "
+            "ground track; the stored leg records only the orbit centre, and "
+            "assessing that point alone under-reports the route footprint by "
+            "the orbit radius",
+            leg=leg,
+        )
+    if not math.isfinite(orbit_radius_m) or orbit_radius_m <= 0.0:
+        raise SpatialSamplingError(
+            "circular loiter orbit radius must be finite and positive",
+            leg=leg,
+        )
+
+    circumference_m = 2.0 * math.pi * orbit_radius_m
+    vertices = max(_MIN_ORBIT_VERTICES, math.ceil(circumference_m / spacing_m))
+    samples = [
+        SpatialSample(
+            leg=leg,
+            fraction=0.0,
+            lat=leg.start_lat,
+            lon=leg.start_lon,
+            altitude_amsl_m=leg.start_alt_amsl_m,
+        )
+    ]
+    # The ground track repeats every lap, so one closed lap covers the whole
+    # dwell footprint. Fractions advance monotonically across the leg to keep
+    # the contract every other sampled leg satisfies.
+    for index in range(vertices + 1):
+        azimuth_deg = 360.0 * index / vertices
+        lon, lat, _ = geod.fwd(
+            leg.start_lon,
+            leg.start_lat,
+            azimuth_deg,
+            orbit_radius_m,
+        )
+        samples.append(
+            SpatialSample(
+                leg=leg,
+                fraction=index / vertices,
+                lat=lat,
+                lon=lon,
+                altitude_amsl_m=_interpolate_altitude(leg, index / vertices),
             )
         )
     return samples

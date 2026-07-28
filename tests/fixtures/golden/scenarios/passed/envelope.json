@@ -84,18 +84,18 @@
           "time_s": 60.0
         },
         {
-          "energy_wh": 7.5,
+          "energy_wh": 20.0,
           "leg_index": 4,
           "phase": "rtl_transit",
-          "power_source": "vehicle.energy.cruise_power_w",
-          "power_w": 450.0,
+          "power_source": "vehicle.energy.hover_power_w",
+          "power_w": 1200.0,
           "route_item_id": "rtl",
           "route_item_index": 3,
           "time_s": 60.0
         }
       ],
-      "reserve_at_landing_percent": 94.95619988,
-      "reserve_at_landing_wh": 854.60579894,
+      "reserve_at_landing_percent": 93.56731099,
+      "reserve_at_landing_wh": 842.10579894,
       "reserve_threshold_percent": 25.0,
       "reserve_threshold_wh": 225.0,
       "rth_reserve_timeline": [
@@ -103,59 +103,59 @@
           "energy_remaining_before_rth_wh": 888.88888889,
           "is_feasible": true,
           "leg_index": 0,
-          "reserve_after_rth_wh": 883.88888889,
-          "reserve_margin_wh": 658.88888889,
+          "reserve_after_rth_wh": 875.55555556,
+          "reserve_margin_wh": 650.55555556,
           "route_item_id": "takeoff",
           "route_item_index": 0,
           "rth_distance_m": 0.0,
-          "rth_energy_wh": 5.0
+          "rth_energy_wh": 13.33333333
         },
         {
           "energy_remaining_before_rth_wh": 883.33333333,
           "is_feasible": true,
           "leg_index": 1,
-          "reserve_after_rth_wh": 872.38826637,
-          "reserve_margin_wh": 647.38826637,
+          "reserve_after_rth_wh": 859.5100516,
+          "reserve_margin_wh": 634.5100516,
           "route_item_id": "wp1",
           "route_item_index": 1,
           "rth_distance_m": 496.08964332,
-          "rth_energy_wh": 10.94506697
+          "rth_energy_wh": 23.82328173
         },
         {
           "energy_remaining_before_rth_wh": 882.10579894,
           "is_feasible": true,
           "leg_index": 2,
-          "reserve_after_rth_wh": 870.1581675,
-          "reserve_margin_wh": 645.1581675,
+          "reserve_after_rth_wh": 857.31832103,
+          "reserve_margin_wh": 632.31832103,
           "route_item_id": "loiter",
           "route_item_index": 2,
           "rth_distance_m": 640.45892746,
-          "rth_energy_wh": 11.94763144
+          "rth_energy_wh": 24.78747791
         },
         {
           "energy_remaining_before_rth_wh": 862.10579894,
           "is_feasible": true,
           "leg_index": 3,
-          "reserve_after_rth_wh": 852.15071371,
-          "reserve_margin_wh": 627.15071371,
+          "reserve_after_rth_wh": 839.65071371,
+          "reserve_margin_wh": 614.65071371,
           "route_item_id": "loiter",
           "route_item_index": 2,
           "rth_distance_m": 353.53227242,
-          "rth_energy_wh": 9.95508523
+          "rth_energy_wh": 22.45508523
         },
         {
-          "energy_remaining_before_rth_wh": 854.60579894,
+          "energy_remaining_before_rth_wh": 842.10579894,
           "is_feasible": true,
           "leg_index": 4,
-          "reserve_after_rth_wh": 854.60579894,
-          "reserve_margin_wh": 629.60579894,
+          "reserve_after_rth_wh": 842.10579894,
+          "reserve_margin_wh": 617.10579894,
           "route_item_id": "rtl",
           "route_item_index": 3,
           "rth_distance_m": 0.0,
           "rth_energy_wh": 0.0
         }
       ],
-      "total_energy_wh": 45.39420106,
+      "total_energy_wh": 57.89420106,
       "usable_energy_wh": 675.0
     },
     "failure": null,
@@ -344,7 +344,14 @@
       {
         "code": "ENERGY_MODEL_UNCALIBRATED",
         "leg_index": null,
-        "message": "vehicle.calibration_status is not declared, so every energy figure below rests on unvalidated coefficients. Fit a calibration profile from a real flight trace (bvlos-sim calibrate) and pass it with --calibration, or set calibration_status to manufacturer_derived once the values come from published data.",
+        "message": "vehicle.calibration_status is not declared, so every energy figure below rests on unvalidated coefficients. Fit a calibration profile from a real flight trace (bvlos-sim calibrate), then pass the profile with --calibration and its traces with --calibration-traces, or set calibration_status to manufacturer_derived once the values come from published data.",
+        "route_item_id": null,
+        "route_item_index": null
+      },
+      {
+        "code": "HOVER_POWER_USED_AS_DESCENT_POWER",
+        "leg_index": null,
+        "message": "vehicle.energy.descent_power_w is missing, so powered descent is billed at hover power. The substitution is conservative but unmeasured; declare descent_power_w to budget the descent against the aircraft's real draw.",
         "route_item_id": null,
         "route_item_index": null
       }
@@ -399,7 +406,8 @@
     "verdict": "no_go",
     "warning_codes": [
       "LOITER_ASSUMED_ZERO_GROUND_DISTANCE",
-      "ENERGY_MODEL_UNCALIBRATED"
+      "ENERGY_MODEL_UNCALIBRATED",
+      "HOVER_POWER_USED_AS_DESCENT_POWER"
     ]
   },
   "provenance": {
@@ -421,7 +429,7 @@
   },
   "scenario_id": "pipeline-passed-v1",
   "scenario_schema_version": "scenario.v1",
-  "schema_version": "scenario-report.v3",
+  "schema_version": "scenario-report.v4",
   "status": "passed",
   "timeline": [
     {

@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 
+from bvlos_sim.adapters.markdown import threshold_percent_of_deliverable
 from bvlos_sim.adapters.scenario_envelope import ScenarioResultEnvelope
 from bvlos_sim.estimator.core.scenario import (
     AssertionOutcome,
@@ -142,11 +143,16 @@ def _render_energy_section(envelope: ScenarioResultEnvelope) -> Lines:
         f"- Feasible: `{str(energy.is_feasible).lower()}`",
         f"- Total energy Wh: `{_fmt(energy.total_energy_wh)}`",
         f"- Battery capacity Wh: `{_fmt(energy.battery_capacity_wh)}`",
+        f"- Deliverable capacity Wh: `{_fmt(energy.deliverable_capacity_wh)}`",
         f"- Usable energy Wh: `{_fmt(energy.usable_energy_wh)}`",
-        f"- Reserve threshold percent: `{_fmt(energy.reserve_threshold_percent)}`",
+        "- Reserve policy percent of battery capacity: "
+        f"`{_fmt(energy.reserve_threshold_percent)}`",
         f"- Reserve threshold Wh: `{_fmt(energy.reserve_threshold_wh)}`",
+        "- Reserve threshold percent of deliverable capacity: "
+        f"`{_fmt(threshold_percent_of_deliverable(energy))}`",
         f"- Reserve at landing Wh: `{_fmt(energy.reserve_at_landing_wh)}`",
-        f"- Reserve at landing percent: `{_fmt(energy.reserve_at_landing_percent)}`",
+        "- Reserve at landing percent of deliverable capacity: "
+        f"`{_fmt(energy.reserve_at_landing_percent)}`",
         f"- Energy legs: `{len(energy.legs)}`",
     ]
     return _section("Energy Feasibility", body)

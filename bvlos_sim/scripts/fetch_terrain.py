@@ -1,4 +1,11 @@
-"""Fetch SRTM terrain elevation and write a terrain.yaml for GridTerrainProvider."""
+"""Fetch SRTM terrain elevation and write a terrain.yaml for GridTerrainProvider.
+
+The written grid carries a `metadata` block recording when it was fetched, the
+bounding box and step it covers, and — when `--void-policy interpolate` filled
+SRTM holes — how many of its cells hold a synthesised elevation rather than a
+measured one. Every asset loader ignores unknown top-level keys, so grids
+written before that block existed keep loading unchanged.
+"""
 
 import argparse
 import math
@@ -13,9 +20,15 @@ except ImportError:
     srtm = None  # type: ignore[assignment]
 
 try:  # package import
-    from ._attribution import SRTM, print_attribution
+    from ._attribution import SRTM, SRTM_LICENCE, print_attribution
+    from ._provenance import asset_metadata
 except ImportError:  # executed as a script
-    from _attribution import SRTM, print_attribution  # type: ignore[no-redef]
+    from _attribution import (  # type: ignore[no-redef]
+        SRTM,
+        SRTM_LICENCE,
+        print_attribution,
+    )
+    from _provenance import asset_metadata  # type: ignore[no-redef]
 
 # SRTM tiles exist between 56 degrees south and 60 degrees north only.
 _SRTM_LAT_MIN = -56.0
@@ -44,7 +57,14 @@ def _sample_grid(
     lon_max: float,
     step: float,
     void_policy: str = "fail",
-) -> tuple[list[float], list[float], list[list[float]]]:
+) -> tuple[list[float], list[float], list[list[float]], int]:
+    """Sample SRTM over a grid, returning (lats, lons, rows, filled_void_count).
+
+    The void count leaves this function because the caller writes it into the
+    asset metadata: a fetch that synthesised 49 of 961 elevations produces a
+    file indistinguishable from a fully measured one once the stderr line has
+    scrolled away.
+    """
     if not -90.0 <= lat_min < lat_max <= 90.0:
         raise ValueError("latitude bounds must lie between -90 and 90")
     if not -180.0 <= lon_min < lon_max <= 180.0:
@@ -101,23 +121,24 @@ def _sample_grid(
         rows.append(row)
     print()
 
+    voids = 0
     if void_policy == "interpolate":
-        rows = _fill_voids(rows, lats=lats, lons=lons)
+        rows, voids = _fill_voids(rows)
 
-    return lats, lons, rows
+    return lats, lons, rows, voids
 
 
 def _fill_voids(
     rows: list[list[float | None]],
-    *,
-    lats: list[float],
-    lons: list[float],
-) -> list[list[float]]:
+) -> tuple[list[list[float]], int]:
     """Fill SRTM voids from the nearest sampled elevation.
 
     A void is missing data, not sea level: writing 0.0 would silently claim the
     ground is at the datum. Filling from the nearest real sample keeps the grid
     usable while staying honest about where the number came from.
+
+    "Honest" only held for as long as the terminal scrollback did, so the count
+    is returned as well as printed and the caller records it in the asset.
     """
 
     known = [
@@ -147,8 +168,44 @@ def _fill_voids(
             f"  filled {voids} SRTM void(s) from the nearest sampled elevation",
             file=sys.stderr,
         )
-    return filled
+    return filled, voids
 
+
+def terrain_metadata(
+    *,
+    lat_min: float,
+    lat_max: float,
+    lon_min: float,
+    lon_max: float,
+    step_deg: float,
+    void_policy: str,
+    void_cells_filled: int,
+    cell_count: int,
+) -> dict[str, object]:
+    """Return the provenance block written alongside the elevation grid.
+
+    `void_cells_filled` is the part that has to survive the run:
+    `--void-policy interpolate` writes fabricated elevations that are
+    indistinguishable from measured ones once the stderr line is gone, and
+    `examples/real_world/README.md` recommends that flag for the demo.
+    """
+    return asset_metadata(
+        source="NASA SRTM via srtm.py",
+        licence=SRTM_LICENCE,
+        extra={
+            "bbox": {
+                "lat_min": lat_min,
+                "lat_max": lat_max,
+                "lon_min": lon_min,
+                "lon_max": lon_max,
+            },
+            "step_deg": step_deg,
+            "vertical_reference": "AMSL",
+            "void_policy": void_policy,
+            "void_cells_filled": void_cells_filled,
+            "cell_count": cell_count,
+        },
+    )
 
 
 def main() -> None:
@@ -196,7 +253,7 @@ def main() -> None:
     print("(SRTM tiles will be downloaded and cached on first run)")
 
     try:
-        lats, lons, rows = _sample_grid(
+        lats, lons, rows, voids = _sample_grid(
             args.lat_min,
             args.lat_max,
             args.lon_min,
@@ -204,7 +261,12 @@ def main() -> None:
             args.step_deg,
             void_policy=args.void_policy,
         )
-    except (RuntimeError, ValueError) as exc:
+    except Exception as exc:  # noqa: BLE001 - see comment
+        # Deliberately broad, for the same reason as the handler in
+        # `fetch_all.py`: `srtm.py` signals a failed tile download with a bare
+        # `Exception` ("Cannot retrieve %s" / "Connection to %s failed
+        # (timeout)", srtm/data.py), so a narrower clause turns the most
+        # ordinary terrain failure into a traceback instead of an error line.
         sys.exit(f"Error: {exc}")
 
     grid = {
@@ -213,6 +275,16 @@ def main() -> None:
         "step_lat_deg": args.step_deg,
         "step_lon_deg": args.step_deg,
         "elevations_m": rows,
+        "metadata": terrain_metadata(
+            lat_min=args.lat_min,
+            lat_max=args.lat_max,
+            lon_min=args.lon_min,
+            lon_max=args.lon_max,
+            step_deg=args.step_deg,
+            void_policy=args.void_policy,
+            void_cells_filled=voids,
+            cell_count=len(lats) * len(lons),
+        ),
     }
 
     out = Path(args.output)
@@ -221,6 +293,12 @@ def main() -> None:
         yaml.dump(grid, default_flow_style=None, sort_keys=False), encoding="utf-8"
     )
     print(f"Wrote {out} ({len(lats)} rows × {len(lons)} cols)")
+    if voids:
+        print(
+            f"       metadata.void_cells_filled = {voids} of {len(lats) * len(lons)} "
+            "cells hold an interpolated elevation, not a measured one",
+            file=sys.stderr,
+        )
     print_attribution(SRTM)
 
 

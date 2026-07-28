@@ -14,7 +14,7 @@
     "Static landing-zone reachability uses geodesic-aware Dubins distance when entry heading and vehicle turn radius are known, otherwise straight-line geodesic distance; divert energy integrates the active wind provider through a per-segment wind-triangle ground speed and adds the terminal vertical energy to the landing-surface altitude.",
     "Landing-zone v1 excludes terrain, obstacles, dynamic availability, suitability scoring, and comms dependency.",
     "Minimum terrain clearance is evaluated on airborne legs only; vertical-takeoff and landing-transit legs touch the landing surface by definition and are exempt. Obstacle clearance is still evaluated on every leg, including those two.",
-    "Energy feasibility is only as good as the vehicle's power coefficients. A vehicle declaring calibration_status placeholder_values, or declaring nothing, raises ENERGY_MODEL_UNCALIBRATED, which blocks the operational GO until the operator supplies a calibration profile or acknowledges the code.",
+    "Energy feasibility is only as good as the vehicle's power coefficients. placeholder_values, an omitted status, or a serialized log_calibrated claim without a matching runtime proof raises ENERGY_MODEL_UNCALIBRATED; manufacturer_derived raises the separate waivable ENERGY_MODEL_CALIBRATION_SELF_DECLARED attestation. Operational log_calibrated credit exists only when supplied normalized trace documents reproduce the profile's dataset id, source trace ids, and deterministic fitted parameter digest. The runtime proof is never serialized into a vehicle file; provenance.calibration_lineage records the trace document hashes and reproduced parameter digest. These hashes establish reproducibility and integrity, not that the logged flight actually occurred.",
     "Dynamic landing-zone availability is a scenario-only feature; availability changes are resolved deterministically against the scenario timeline and do not affect the estimate CLI.",
     "Divert route estimates use geodesic-aware Dubins path distance (bank-angle-constrained arc + straight sampled to target geometry boundary points) when entry heading and vehicle turn radius are known; otherwise straight-line geodesic distance. When a wind provider is configured, a wind-triangle correction is applied to the divert ground speed; without a wind provider, TAS is used and a DIVERT_ENERGY_TAS_ONLY warning is emitted.",
     "Monte Carlo uncertainty sampling uses a seeded pseudo-random number generator; results are reproducible for a given seed, sample count, and uncertainty parameters. Wind sampling overrides any mission wind provider with a ConstantWindProvider per sample."
@@ -41,14 +41,14 @@
     }
   ],
   "input_schema_versions": {
-    "calibration": "calibration-profile.v1",
+    "calibration": "calibration-profile.v2",
     "geofences": "geofence-geojson.v1",
     "landing_zones": "landing-zone-geojson.v1",
     "mission": "mission.v7",
     "obstacles": "obstacle-geojson.v1",
     "population": "population-grid.v2",
     "terrain": "terrain-grid.v1",
-    "vehicle": "vehicle.v5",
+    "vehicle": "vehicle.v6",
     "wind_grid": "wind-grid.v1"
   },
   "operational_readiness": {
@@ -73,6 +73,7 @@
     "warning_codes": []
   },
   "provenance": {
+    "calibration_lineage": null,
     "estimator_api": "estimator.try_estimate_mission_distance_time",
     "inputs": {
       "mission": {
@@ -164,7 +165,7 @@
     "scope": "completed_legs_only",
     "unavailable_fields": []
   },
-  "schema_version": "estimator-envelope.v10",
+  "schema_version": "estimator-envelope.v11",
   "status": "error",
   "tool_version": "0.0.0-test"
 }

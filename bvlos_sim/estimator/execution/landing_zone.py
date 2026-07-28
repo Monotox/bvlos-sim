@@ -19,7 +19,11 @@ from bvlos_sim.estimator.core.results import (
     LandingZoneStateReachability,
     LegEstimate,
 )
-from bvlos_sim.estimator.execution.energy import EmergencyPathEstimate, estimate_emergency_path
+from bvlos_sim.estimator.execution.energy import (
+    EmergencyPathEstimate,
+    estimate_emergency_path,
+    reserve_percent_of_deliverable,
+)
 from bvlos_sim.estimator.execution.runtime import EstimationContext
 from bvlos_sim.estimator.execution.spatial import polygon_set_to_geometry_list
 from bvlos_sim.estimator.execution.spatial_sampling import (
@@ -167,7 +171,17 @@ def evaluate_landing_zone_reachability(
         checked_zone_count=len(compiled_zones),
         checked_state_count=len(states),
         max_allowed_distance_m=max_distance_m,
-        reserve_threshold_percent=energy.reserve_threshold_percent,
+        # Re-expressed against the deliverable capacity, because every state in
+        # this same object measures reserve_after_divert_percent against it.
+        # energy.reserve_threshold_percent is a percentage of the *nameplate*
+        # capacity by design, so passing it through put two denominators in one
+        # object: on a 900 Wh pack at usable_capacity_fraction 0.5 with a 25 %
+        # threshold, 156 of 601 states printed a divert reserve of ~49.9 %
+        # above a "25.00" threshold they had just failed on the Wh figures.
+        reserve_threshold_percent=reserve_percent_of_deliverable(
+            energy.reserve_threshold_wh,
+            deliverable_capacity_wh=energy.deliverable_capacity_wh,
+        ),
         reserve_threshold_wh=energy.reserve_threshold_wh,
         unavailable_zone_ids=sorted(all_unavailable),
         states=states,
@@ -316,6 +330,7 @@ def _route_reachability_states(
         context.route_legs,
         geod=context.geod,
         max_segment_length_m=context.resolved_options.max_segment_length_m,
+        loiter_orbit_radius_m=context.vehicle.performance.turn_radius_m,
     )
     energy_by_leg = {leg.leg_index: leg for leg in energy.legs}
     states: list[RouteReachabilityState] = []
@@ -501,8 +516,9 @@ def _evaluate_state(
     )
     divert_energy_wh = selected.emergency.total_energy_wh
     reserve_after_divert_wh = energy_remaining_wh - divert_energy_wh
-    reserve_after_divert_percent = (
-        reserve_after_divert_wh / energy.battery_capacity_wh * 100.0
+    reserve_after_divert_percent = reserve_percent_of_deliverable(
+        reserve_after_divert_wh,
+        deliverable_capacity_wh=energy.deliverable_capacity_wh,
     )
     reserve_ok = reserve_after_divert_wh >= energy.reserve_threshold_wh
     return _state_record(

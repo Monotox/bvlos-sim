@@ -7,7 +7,7 @@ from pydantic import ValidationError
 
 import bvlos_sim.adapters.cli_contract as cli
 from bvlos_sim.adapters.calibration import (
-    load_and_apply_calibration,
+    load_and_apply_calibration_candidate,
     load_calibration_profile,
 )
 from bvlos_sim.adapters.assets.geofence_geojson import GeofenceLoadError
@@ -81,9 +81,9 @@ def validate(
         "--calibration",
         resolve_path=True,
         help=(
-            "Optional calibration-profile.v1 JSON to layer on the vehicle before "
-            "estimating. Overrides matching performance fields; must reference this "
-            "vehicle_id."
+            "Optional calibration-profile.v2 candidate to test against this "
+            "independent trace. Its values are applied without operational trust; "
+            "validation never grants log_calibrated status."
         ),
     ),
     format: cli.DocumentOutputFormat = typer.Option(
@@ -120,7 +120,7 @@ def validate(
         calibration_profile = None
         if calibration is not None:
             calibration_profile, _ = load_calibration_profile(calibration)
-            vehicle_model, _ = load_and_apply_calibration(
+            vehicle_model, _ = load_and_apply_calibration_candidate(
                 vehicle_model, calibration
             )
         normalized_trace, _trace_document = load_flight_trace(trace)

@@ -24,6 +24,7 @@ from bvlos_sim.estimator.execution.runtime.capabilities import Capabilities
 from bvlos_sim.estimator.execution.runtime.failure_translation import error_from_failure
 from bvlos_sim.estimator.execution.runtime.options import ResolvedOptions
 from bvlos_sim.estimator.execution.runtime.state import FlightState
+from bvlos_sim.schemas.calibration import VerifiedCalibration
 from bvlos_sim.schemas.mission import MissionPlan
 from bvlos_sim.schemas.vehicle import VehicleProfile
 
@@ -32,6 +33,7 @@ from bvlos_sim.schemas.vehicle import VehicleProfile
 class EstimationContext:
     mission: MissionPlan
     vehicle: VehicleProfile
+    verified_calibration: VerifiedCalibration | None
     wind_provider: WindProvider
     terrain_provider: TerrainProvider | None
     population_provider: GridPopulationProvider | None

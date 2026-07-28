@@ -2,13 +2,19 @@
 
 ## Reporting a Vulnerability
 
+If the report contains sensitive details — anything that would hand a working
+exploit to a reader — use [GitHub private vulnerability
+reporting](https://github.com/Monotox/bvlos-sim/security/advisories/new). It is
+enabled on this repository, so a private channel always exists and a public
+issue is never the only option.
+
 For non-sensitive security reports, open a GitHub Issue with reproduction steps,
 affected versions, and expected impact.
 
-If the report contains sensitive details, do not publish exploit information in
-a public issue. Use GitHub private vulnerability reporting or a private security
-advisory if it is enabled for the repository. If no private channel is available,
-open a minimal issue requesting a private disclosure channel.
+Because this tool parses third-party inputs — fetched GeoJSON, forecast grids,
+mission and vehicle files authored elsewhere — a crash, hang, or unbounded
+resource use triggered by a malformed input file is in scope, not just a
+memory-safety or privilege issue.
 
 ## CVE Process
 

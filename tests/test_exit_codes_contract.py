@@ -150,6 +150,65 @@ def test_calibrate_internal_error_exit_code(monkeypatch: pytest.MonkeyPatch) -> 
     assert result.exit_code == INTERNAL_ERROR
 
 
+# --- output writes --------------------------------------------------------
+
+
+def test_estimate_unwritable_output_is_not_an_internal_error(tmp_path: Path) -> None:
+    """A refused --output destination is the operator's to fix, not a crash.
+
+    Reporting it as ``INTERNAL_ERROR`` (13) told an automated runner the
+    estimator had broken when the real cause was a mistyped directory, a
+    read-only mount or a full disk — all of which the run itself can name.
+    ``--no-clobber`` already exits ``INVALID_INPUT`` for the neighbouring
+    "this --output path is unusable" case; this matches it.
+    """
+    unwritable = tmp_path / "missing-directory" / "report.json"
+
+    result = runner.invoke(
+        app,
+        ["estimate", str(_MISSION), str(_VEHICLE), "--output", str(unwritable)],
+    )
+
+    assert result.exit_code == int(CliExitCode.INVALID_INPUT)
+    assert result.exit_code != INTERNAL_ERROR
+    diagnostic = json.loads(result.stdout)["diagnostics"][-1]
+    assert diagnostic["message"] != "Unexpected internal error while running estimator CLI."
+    assert str(unwritable) in diagnostic["message"]
+    assert diagnostic["context"]["output_path"] == str(unwritable)
+    assert diagnostic["context"]["os_error"]
+    assert diagnostic["context"]["stage"] == "output_write"
+
+
+def test_estimate_no_clobber_and_unwritable_output_agree(tmp_path: Path) -> None:
+    """Both say the same thing: the --output path you gave cannot be used."""
+    existing = tmp_path / "report.json"
+    existing.write_text("{}", encoding="utf-8")
+
+    refused = runner.invoke(
+        app,
+        [
+            "estimate",
+            str(_MISSION),
+            str(_VEHICLE),
+            "--output",
+            str(existing),
+            "--no-clobber",
+        ],
+    )
+    unwritable = runner.invoke(
+        app,
+        [
+            "estimate",
+            str(_MISSION),
+            str(_VEHICLE),
+            "--output",
+            str(tmp_path / "nope" / "report.json"),
+        ],
+    )
+
+    assert refused.exit_code == unwritable.exit_code == int(CliExitCode.INVALID_INPUT)
+
+
 # --- broken pipe ----------------------------------------------------------
 
 
