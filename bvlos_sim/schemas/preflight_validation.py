@@ -12,11 +12,16 @@ so the same inputs always produce byte-identical output.
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Any, Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-PREFLIGHT_VALIDATION_SCHEMA_VERSION = "preflight-validation.v1"
+# Final so the value keeps its Literal type: as a plain str it widened, and
+# every construction of PreflightValidationReport then failed to type-check
+# against the Literal-annotated schema_version field it was written for.
+PREFLIGHT_VALIDATION_SCHEMA_VERSION: Final[Literal["preflight-validation.v1"]] = (
+    "preflight-validation.v1"
+)
 
 
 class PreflightError(BaseModel):

@@ -10,6 +10,7 @@ plain-text lines or a deterministic ``preflight-validation.v1`` JSON envelope.
 
 from __future__ import annotations
 
+import functools
 import json
 from collections.abc import Callable
 from pathlib import Path
@@ -182,7 +183,7 @@ def mission_asset_checks(
         check, _ = check_file(
             role=role,
             path_str=str(relative),
-            loader=lambda res=resolved, fn=loader: fn(res),
+            loader=functools.partial(loader, resolved),
         )
         checks.append(check)
     return checks
@@ -271,7 +272,7 @@ _OPTIONAL_SAFETY_BLOCKS = ("constraints", "assets", "policy")
 
 def mission_block_notes(mission: Any) -> list[str]:
     """Advisory notes for safety-relevant blocks the mission never declared."""
-    fields_set = getattr(mission, "model_fields_set", frozenset())
+    fields_set: frozenset[str] = getattr(mission, "model_fields_set", frozenset())
     absent = [name for name in _OPTIONAL_SAFETY_BLOCKS if name not in fields_set]
     if not absent:
         return []

@@ -43,6 +43,9 @@ jobs:
       - name: Run ruff
         run: uv run --locked ruff check .
 
+      - name: Run mypy
+        run: uv run --with mypy --with types-PyYAML mypy bvlos_sim
+
       - name: Run pytest
         run: uv run --locked pytest
 
