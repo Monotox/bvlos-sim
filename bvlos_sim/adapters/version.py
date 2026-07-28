@@ -2,13 +2,16 @@
 
 import os
 import re
+import sys
 import tomllib
+import warnings
 from importlib import metadata as importlib_metadata
 from pathlib import Path
 
-# When set, overrides the resolved tool version everywhere outputs embed it.
-# The test suite pins this to a placeholder so golden fixtures stay version-agnostic
-# and a release version bump never churns them (Ticket 098, strategy B).
+# When set *and the process is a test run*, overrides the resolved tool version
+# everywhere outputs embed it. The test suite pins this to a placeholder so
+# golden fixtures stay version-agnostic and a release version bump never churns
+# them (Ticket 098, strategy B). It is refused anywhere else: see tool_version.
 TOOL_VERSION_ENV = "BVLOS_SIM_TOOL_VERSION"
 
 # Name of this distribution as declared in pyproject.toml and recorded in
@@ -25,15 +28,45 @@ UNKNOWN_VERSION = "0+unknown"
 _CHECKOUT_ROOT = Path(__file__).resolve().parents[2]
 
 
+def _running_under_pytest() -> bool:
+    """Whether this process is a test run, and so may pin its own tool version.
+
+    Reads ``sys.modules`` rather than a marker variable such as
+    ``PYTEST_CURRENT_TEST`` deliberately: the entire point of the check is that
+    the ambient environment must not get to choose the answer. Nothing an
+    operator can export from a shell profile puts pytest in this process.
+    """
+    return "pytest" in sys.modules
+
+
 def tool_version() -> str:
     """Return the bvlos-sim version embedded in generated outputs.
 
-    Honors the ``BVLOS_SIM_TOOL_VERSION`` override first, then the resolved
-    package version.
+    ``tool_version`` is the one field in an evidence bundle that says which
+    code produced it, and the sha256 provenance carried alongside it for
+    regulatory audit is worth nothing if that field can be dictated by the
+    ambient environment. So the ``BVLOS_SIM_TOOL_VERSION`` override applies
+    only to a test run, which is the one context that needs it: it exists so
+    golden fixtures stay version-agnostic across a release bump (Ticket 098).
+
+    Anywhere else the resolved package version wins and the override is
+    refused out loud. It used to be honored unconditionally and silently, so
+    ``BVLOS_SIM_TOOL_VERSION=99.99.99-EVIL`` relabelled every envelope, and a
+    stale value left exported in a batch worker's shell profile mislabelled
+    every artifact that worker produced — a trap ``docs/tickets/103`` already
+    had to warn operators about in prose, having no way to enforce it here.
     """
     override = os.environ.get(TOOL_VERSION_ENV)
     if override:
-        return override
+        if _running_under_pytest():
+            return override
+        warnings.warn(
+            f"Ignoring {TOOL_VERSION_ENV}={override!r}. The tool version "
+            "recorded in an output envelope is provenance, not configuration, "
+            "and is overridable only under the test suite.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
     return resolved_package_version()
 
 

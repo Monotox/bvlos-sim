@@ -36,6 +36,8 @@ def test_shipped_calibration_applies_to_estimate() -> None:
             str(_VEHICLE),
             "--calibration",
             str(_CALIBRATION),
+            "--calibration-traces",
+            str(_TRACE),
             "--format",
             "summary",
             "--engineering-only",

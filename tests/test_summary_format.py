@@ -28,6 +28,7 @@ from bvlos_sim.schemas.stochastic import (
     StochasticPropagationResult,
 )
 from bvlos_sim.adapters.envelope import DeterminismMetadata, ProvenanceInput
+from bvlos_sim.adapters.operational_readiness import evaluate_operational_readiness
 from bvlos_sim.adapters.stochastic_envelope import StochasticProvenance, StochasticResultEnvelope
 from bvlos_sim.adapters.stochastic_markdown import render_stochastic_markdown
 from bvlos_sim.adapters.summary import (
@@ -96,13 +97,59 @@ def _assert_one_line(output: str) -> None:
     assert output.strip() == output
 
 
-def test_feasible_estimate_summary_contains_reserve_and_flight() -> None:
-    output = format_estimate_summary(_estimate(energy=_energy()))
+def test_engineering_only_summary_contains_reserve_and_flight() -> None:
+    """``--engineering-only`` is the one mode that may print an ungated FEASIBLE.
 
-    assert output.startswith("FEASIBLE")
+    This test used to pin ``startswith("FEASIBLE")`` for a bare estimate with
+    no operational evidence at all — the exact shape the readiness gate exists
+    to reject. The physics fields it checks are unchanged; only the mode that
+    legitimately reports the physics verdict is now stated explicitly.
+    """
+    output = format_estimate_summary(_estimate(energy=_energy()), engineering_only=True)
+
+    assert output.split()[0] == "FEASIBLE"
     assert "reserve 38.2 %" in output
     assert "flight 24m 13s" in output
     _assert_one_line(output)
+
+
+def test_summary_label_follows_the_readiness_gate_not_the_estimator_status() -> None:
+    """A mission the checklist calls NO-GO must not read FEASIBLE at the flight line.
+
+    ``estimate --format summary`` reported the raw estimator status while
+    ``--format checklist`` printed ``Status: NO-GO`` and ``batch`` printed
+    ``INFEASIBLE`` for the very same inputs — all three exiting 10. The
+    summary line is the one an operator reads before launching, and it was the
+    one saying the mission was good to go. ``docs/design.md`` makes "no
+    renderer-dependent verdicts" a versioned contract.
+    """
+    estimate = _estimate(energy=_energy())
+    assert estimate.status == EstimateStatus.SUCCESS
+    assert not evaluate_operational_readiness(estimate).is_go
+
+    output = format_estimate_summary(estimate)
+
+    assert output.split()[0] == "INFEASIBLE"
+    _assert_one_line(output)
+
+
+def test_summary_status_token_is_exactly_matchable() -> None:
+    """A shell script must be able to gate on the verdict without a substring trap.
+
+    ``"INFEASIBLE".find("FEASIBLE")`` succeeds, so ``grep FEASIBLE`` reads
+    every rejected mission as a pass. The status is therefore the first
+    whitespace-delimited field and is compared for equality — ``awk '{print
+    $1}'``, never a substring search.
+    """
+    estimate = _estimate(energy=_energy())
+    blocked = format_estimate_summary(estimate)
+    allowed = format_estimate_summary(estimate, engineering_only=True)
+
+    # The trap itself is real and is why equality on field 1 is the contract.
+    assert "FEASIBLE" in blocked
+    assert blocked.split()[0] == "INFEASIBLE"
+    assert allowed.split()[0] == "FEASIBLE"
+    assert blocked.split()[0] != allowed.split()[0]
 
 
 def test_infeasible_estimate_summary_ends_with_failure_code() -> None:
@@ -756,3 +803,34 @@ def test_stochastic_markdown_long_timeline_is_downsampled_to_at_most_20_rows() -
     assert len(timeline_data_rows) <= 20
     # With 25 points and stride=2, we get 13 sampled rows
     assert "| 1.00 |" not in output  # odd indices skipped by stride-2 sampling
+
+
+def test_engineering_only_summary_token_agrees_with_its_exit_code() -> None:
+    """The summary token and the exit code must never disagree.
+
+    Unifying the label on the readiness gate fixed one renderer/verdict split
+    and opened its mirror image: `--engineering-only` moves the exit code onto
+    pure computational feasibility, so the gated label printed `INFEASIBLE`
+    beside exit 0. Both modes now render the verdict their own exit code
+    reports.
+    """
+    from typer.testing import CliRunner
+
+    from bvlos_sim.adapters.cli import CliExitCode, app
+
+    runner = CliRunner()
+    args = [
+        "estimate",
+        "examples/real_world/alpine_mission.yaml",
+        "examples/real_world/quadplane_v1.yaml",
+        "--format",
+        "summary",
+    ]
+
+    gated = runner.invoke(app, args)
+    engineering = runner.invoke(app, [*args, "--engineering-only"])
+
+    assert gated.exit_code == int(CliExitCode.INFEASIBLE)
+    assert gated.stdout.split()[0] == "INFEASIBLE"
+    assert engineering.exit_code == int(CliExitCode.SUCCESS)
+    assert engineering.stdout.split()[0] == "FEASIBLE"

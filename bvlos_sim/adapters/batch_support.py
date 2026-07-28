@@ -10,7 +10,7 @@ from rich import box
 from rich.console import Console
 from rich.table import Table
 
-from bvlos_sim.adapters.checklist_markdown import checklist_is_go
+from bvlos_sim.adapters.summary import operational_status_label
 from bvlos_sim.adapters.cli_support import (
     MissionAssetBundle,
     _build_scenario_result_envelope,
@@ -36,7 +36,6 @@ from bvlos_sim.adapters.stochastic_envelope import (
 )
 from bvlos_sim.adapters.stochastic_io import load_stochastic_plan, resolve_stochastic_asset_path
 from bvlos_sim.estimator import (
-    EstimateStatus,
     GeofenceZone,
     LandingZone,
     MissionEstimate,
@@ -74,11 +73,6 @@ _BATCH_RUN_INPUT_ERRORS = (
 )
 
 _MINUS_SIGN = "\u2212"
-_STATUS_LABELS: dict[EstimateStatus, str] = {
-    EstimateStatus.SUCCESS: "FEASIBLE",
-    EstimateStatus.INFEASIBLE: "INFEASIBLE",
-    EstimateStatus.ERROR: "ERROR",
-}
 
 
 @dataclass(frozen=True)
@@ -123,13 +117,11 @@ def _status_label(
     *,
     engineering_only: bool,
 ) -> str:
-    if (
-        estimate.status == EstimateStatus.SUCCESS
-        and not engineering_only
-        and not checklist_is_go(estimate)
-    ):
-        return "INFEASIBLE"
-    return _STATUS_LABELS.get(estimate.status, "ERROR")
+    # One implementation, shared with ``--format summary``. A batch row and a
+    # summary line described the same mission as INFEASIBLE and FEASIBLE
+    # because each renderer decided the verdict for itself; there is now
+    # nothing left to drift apart.
+    return operational_status_label(estimate, engineering_only=engineering_only)
 
 
 def _run_estimate(

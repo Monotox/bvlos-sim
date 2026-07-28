@@ -132,6 +132,61 @@ def _yaml_parse_location(
     )
 
 
+# libyaml's parser recurses once per nesting level in C, so a deeply nested
+# document overruns the C stack and takes the process down with SIGSEGV before
+# any Python handler runs — no envelope, no diagnostic, and an exit status
+# outside the documented contract. Assets arrive from third parties (fetched
+# GeoJSON, forecast grids, a mission file from another operator), so the depth
+# has to be bounded before the parser sees it.
+#
+# The scanner is the right place to measure: libyaml tokenises iteratively, so
+# it survives inputs that crash the parser, and scanning costs less than the
+# full load it guards. The deepest asset this repository ships is 7 levels;
+# the observed crash threshold is between 20,000 and 50,000.
+_MAX_DOCUMENT_NESTING_DEPTH = 64
+
+_NESTING_START_TOKENS = (
+    yaml.tokens.BlockSequenceStartToken,
+    yaml.tokens.BlockMappingStartToken,
+    yaml.tokens.FlowSequenceStartToken,
+    yaml.tokens.FlowMappingStartToken,
+)
+_NESTING_END_TOKENS = (
+    yaml.tokens.BlockEndToken,
+    yaml.tokens.FlowSequenceEndToken,
+    yaml.tokens.FlowMappingEndToken,
+)
+
+
+def _reject_excessive_nesting(
+    text: str,
+    *,
+    input_name: str,
+    path: Path,
+    document: InputDocument,
+) -> None:
+    """Raise before a document deep enough to crash the YAML parser is parsed."""
+    depth = 0
+    for token in yaml.scan(text, Loader=_YAML_LOADER):
+        if isinstance(token, _NESTING_START_TOKENS):
+            depth += 1
+            if depth > _MAX_DOCUMENT_NESTING_DEPTH:
+                raise InputLoadError(
+                    f"Unable to parse {input_name} file: nesting is deeper than "
+                    f"{_MAX_DOCUMENT_NESTING_DEPTH} levels.",
+                    input_name=input_name,
+                    path=path,
+                    stage=InputLoadStage.PARSE,
+                    details={
+                        "format": document.format,
+                        "max_nesting_depth": _MAX_DOCUMENT_NESTING_DEPTH,
+                    },
+                    document=document,
+                )
+        elif isinstance(token, _NESTING_END_TOKENS):
+            depth -= 1
+
+
 def _detect_format(path: Path, *, input_name: str) -> str:
     suffix = path.suffix.lower()
     if suffix == ".json":
@@ -169,9 +224,25 @@ def read_and_parse_document(
     )
 
     try:
+        text = raw_bytes.decode("utf-8")
         if format_name == "json":
-            return json.loads(raw_bytes.decode("utf-8")), document
-        return yaml.load(raw_bytes.decode("utf-8"), Loader=_YAML_LOADER), document
+            return json.loads(text), document
+        _reject_excessive_nesting(
+            text, input_name=input_name, path=path, document=document
+        )
+        return yaml.load(text, Loader=_YAML_LOADER), document
+    except RecursionError as exc:
+        # json's scanner recurses per nesting level too, but raises rather than
+        # crashing. Reported as a parse error so a hostile asset stays a bad
+        # input rather than an internal error.
+        raise InputLoadError(
+            f"Unable to parse {input_name} file: nesting is too deep.",
+            input_name=input_name,
+            path=path,
+            stage=InputLoadStage.PARSE,
+            details={"format": format_name, "parse_error_type": type(exc).__name__},
+            document=document,
+        ) from exc
     except (UnicodeDecodeError, json.JSONDecodeError, yaml.YAMLError) as exc:
         location_suffix, location_details = _yaml_parse_location(exc)
         raise InputLoadError(

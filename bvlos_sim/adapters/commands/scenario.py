@@ -1,5 +1,6 @@
 """Deterministic scenario command."""
 
+import functools
 from collections.abc import Callable
 from pathlib import Path
 from typing import Protocol
@@ -7,7 +8,10 @@ from typing import Protocol
 import typer
 
 import bvlos_sim.adapters.cli_contract as cli
-from bvlos_sim.adapters.calibration import load_and_apply_calibration, load_calibration_profile
+from bvlos_sim.adapters.calibration import (
+    load_calibration_profile,
+    load_verify_and_apply_calibration,
+)
 from bvlos_sim.adapters.cli_support import (
     GENERATED_AT_OPTION,
     NO_CLOBBER_OPTION,
@@ -29,6 +33,7 @@ from bvlos_sim.adapters.envelope import OutputFormat
 from bvlos_sim.adapters.assets.geofence_geojson import GeofenceLoadError
 from bvlos_sim.adapters.assets.obstacle_geojson import ObstacleLoadError
 from bvlos_sim.adapters.geojson_export import build_geojson_export
+from bvlos_sim.adapters.flight_log import load_flight_trace
 from bvlos_sim.adapters.io import InputDocument, InputLoadError, load_mission, load_vehicle
 from bvlos_sim.adapters.kml_export import build_kml_export
 from bvlos_sim.adapters.assets.landing_zone_geojson import LandingZoneLoadError
@@ -187,6 +192,7 @@ def _run_scenario_preflight(
     *,
     scenario_file: Path,
     calibration: Path | None,
+    calibration_traces: list[Path],
     as_json: bool,
 ) -> None:
     """Validate scenario, mission, vehicle, calibration, and assets, no run."""
@@ -220,7 +226,7 @@ def _run_scenario_preflight(
                 f"mission: {mission_path.name}: OK"
                 f"{format_note_suffix(mission_check.notes)}"
             )
-        vehicle_check, _ = check_file(
+        vehicle_check, vehicle_result = check_file(
             role="vehicle",
             path_str=vehicle_path.name,
             loader=lambda: load_vehicle(vehicle_path),
@@ -229,14 +235,34 @@ def _run_scenario_preflight(
         if vehicle_check.ok:
             text_lines.append(f"vehicle: {vehicle_path.name}: OK")
         if calibration is not None:
+            calibration_loader = (
+                (lambda: load_calibration_profile(calibration))
+                if vehicle_result is None
+                else (
+                    lambda: load_verify_and_apply_calibration(
+                        vehicle_result[0],
+                        calibration,
+                        trace_paths=calibration_traces,
+                    )
+                )
+            )
             calibration_check, _ = check_file(
                 role="calibration",
                 path_str=calibration.name,
-                loader=lambda: load_calibration_profile(calibration),
+                loader=calibration_loader,
             )
             files.append(calibration_check)
             if calibration_check.ok:
                 text_lines.append(f"calibration: {calibration.name}: OK")
+        for trace_path in calibration_traces:
+            trace_check, _ = check_file(
+                role="calibration-trace",
+                path_str=trace_path.name,
+                loader=functools.partial(load_flight_trace, trace_path),
+            )
+            files.append(trace_check)
+            if trace_check.ok:
+                text_lines.append(f"calibration-trace: {trace_path.name}: OK")
         if mission_result is not None:
             files.extend(
                 mission_asset_checks(mission_result[0], mission_path=mission_path)
@@ -278,8 +304,19 @@ def scenario(
         "--calibration",
         resolve_path=True,
         help=(
-            "Optional calibration-profile.v1 JSON to layer on the vehicle. "
-            "Overrides matching performance fields; must reference this vehicle_id."
+            "Optional calibration-profile.v2 JSON to layer on the vehicle. "
+            "Overrides matching performance fields; must reference this vehicle_id "
+            "and be supplied with every source trace."
+        ),
+    ),
+    calibration_traces: list[Path] | None = typer.Option(
+        None,
+        "--calibration-traces",
+        resolve_path=True,
+        help=(
+            "Flight-trace.v1 JSON files the --calibration profile was fitted "
+            "from; repeat for each. The scenario is refused unless the traces "
+            "reproduce both its dataset id and fitted parameters."
         ),
     ),
     validate_only: bool = typer.Option(
@@ -299,10 +336,19 @@ def scenario(
 ) -> None:
     """Run the deterministic scenario runner and emit a scenario result envelope."""
 
+    trace_paths = list(calibration_traces or [])
+    if calibration is None and trace_paths:
+        cli._exit_with_cli_error(
+            "--calibration-traces needs --calibration: there is no profile to verify.",
+            command="scenario",
+            code=cli.CliExitCode.INVALID_INPUT,
+        )
+
     if validate_only:
         _run_scenario_preflight(
             scenario_file=scenario_file,
             calibration=calibration,
+            calibration_traces=trace_paths,
             as_json=is_json_format(validate_format),
         )
 
@@ -333,10 +379,15 @@ def scenario(
         mission_model, mission_document = load_mission(mission_path)
         vehicle_model, vehicle_document = load_vehicle(vehicle_path)
         if calibration is not None:
-            vehicle_model, calibration_document = load_and_apply_calibration(
-                vehicle_model, calibration
+            (
+                vehicle_model,
+                calibration_document,
+                calibration_lineage,
+            ) = load_verify_and_apply_calibration(
+                vehicle_model, calibration, trace_paths=trace_paths
             )
             mission_assets.calibration_document = calibration_document
+            mission_assets.calibration_lineage = calibration_lineage
 
         _populate_mission_assets(
             mission_assets,

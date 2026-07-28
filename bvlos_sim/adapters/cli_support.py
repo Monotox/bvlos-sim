@@ -15,6 +15,8 @@ import typer
 from pydantic import ValidationError
 
 from bvlos_sim.adapters.envelope import (
+    DiagnosticLevel,
+    EnvelopeDiagnostic,
     EnvelopeInputs,
     EstimatorResultEnvelope,
     OutputFormat,
@@ -85,7 +87,9 @@ from bvlos_sim.estimator import (
     WindLayer,
     run_scenario,
 )
+from bvlos_sim.estimator.core.results import EstimatorContextValue
 from bvlos_sim.schemas import MissionPlan, ScenarioPlan, VehicleProfile
+from bvlos_sim.schemas.calibration import CalibrationLineage
 
 GeoJsonAssetLoadError = GeofenceLoadError | LandingZoneLoadError | ObstacleLoadError
 LoadedAssetT = TypeVar("LoadedAssetT")
@@ -142,6 +146,9 @@ class MissionAssetBundle:
     landing_zones: list[LandingZone] | None = None
     landing_zone_document: InputDocument | None = None
     calibration_document: InputDocument | None = None
+    # Set only when a calibration was applied. Stays None otherwise, so the
+    # envelope can tell "no calibration" apart from "calibration not verified".
+    calibration_lineage: CalibrationLineage | None = None
     mission_id: str | None = None
 
     def envelope_inputs(
@@ -160,6 +167,7 @@ class MissionAssetBundle:
             obstacles=self.obstacle_document,
             wind_grid=self.wind_grid_document,
             calibration=self.calibration_document,
+            calibration_lineage=self.calibration_lineage,
         )
 
     def known_documents(self) -> dict[str, InputDocument | None]:
@@ -199,30 +207,62 @@ UncertaintyEnvelopeRenderer = Callable[[UncertaintyResultEnvelope], str]
 StochasticEnvelopeRenderer = Callable[[StochasticResultEnvelope], str]
 
 
-def _render_estimate_summary(envelope: EstimatorResultEnvelope) -> str:
+def _summary_error_line(diagnostic: EnvelopeDiagnostic) -> str:
+    """Render one error diagnostic as the summary format's single line."""
+    code = str(diagnostic.code)
+    input_name = diagnostic.context.get("input_name")
+    stage = diagnostic.context.get("stage")
+    label = f"{input_name} {stage}" if input_name and stage else None
+    # One line still has to be actionable: without the offending path a
+    # typo is indistinguishable from a schema mismatch.
+    path = diagnostic.context.get("path")
+    detail = f"{code}: {label}" if label else code
+    if path:
+        detail = f"{detail} ({path})"
+    line = f"ERROR   [{detail}]"
+    if diagnostic.message:
+        line = f"{line}   {diagnostic.message}"
+    return line
+
+
+def _blames_a_named_input(diagnostic: EnvelopeDiagnostic) -> bool:
+    """Whether the diagnostic pins one named input file as the cause.
+
+    Only the input and asset loaders populate both keys — ``InputLoadError``
+    from its own fields, the GeoJSON asset loaders from their failure context.
+    A computed feasibility failure never does, so this cannot start rewriting
+    the ordinary ``INFEASIBLE ... [RESERVE_BELOW_THRESHOLD]`` line.
+    """
+    return bool(diagnostic.context.get("input_name")) and bool(
+        diagnostic.context.get("path")
+    )
+
+
+def _render_estimate_summary(
+    envelope: EstimatorResultEnvelope,
+    *,
+    engineering_only: bool = False,
+) -> str:
     result = envelope.result
+    error_diag = next(
+        (d for d in envelope.diagnostics if d.level == DiagnosticLevel.ERROR),
+        None,
+    )
     if result is None:
-        error_diag = next(
-            (d for d in envelope.diagnostics if d.level == "error"),
-            None,
-        )
-        if error_diag is not None:
-            code = str(error_diag.code)
-            input_name = error_diag.context.get("input_name")
-            stage = error_diag.context.get("stage")
-            label = f"{input_name} {stage}" if input_name and stage else None
-            # One line still has to be actionable: without the offending path a
-            # typo is indistinguishable from a schema mismatch.
-            path = error_diag.context.get("path")
-            detail = f"{code}: {label}" if label else code
-            if path:
-                detail = f"{detail} ({path})"
-            line = f"ERROR   [{detail}]"
-            if error_diag.message:
-                line = f"{line}   {error_diag.message}"
-            return line
-        return "ERROR"
-    return format_estimate_summary(result)
+        return _summary_error_line(error_diag) if error_diag is not None else "ERROR"
+    # A failed asset load reaches here carrying a placeholder result that stands
+    # in for the estimate which never ran, so ``result is None`` does not hold
+    # and format_estimate_summary() has nothing to report but the bare code:
+    # a missing geofence file printed "ERROR   [ASSET_LOAD_ERROR]" and dropped
+    # the path, while the same failure on the mission file named it. One line at
+    # the flight line has to say which file, whichever file it was.
+    if (
+        result.status == EstimateStatus.ERROR
+        and error_diag is not None
+        and _blames_a_named_input(error_diag)
+    ):
+        return _summary_error_line(error_diag)
+    return format_estimate_summary(result, engineering_only=engineering_only)
 
 
 def _scenario_result_from_envelope(envelope: ScenarioResultEnvelope) -> ScenarioResult:
@@ -285,9 +325,17 @@ def _render_output(
     envelope: EstimatorResultEnvelope,
     *,
     mission_id: str | None = None,
+    engineering_only: bool = False,
 ) -> str:
     if output_format == OutputFormat.CHECKLIST and mission_id is not None:
         return render_checklist_markdown(envelope, mission_id=mission_id)
+    if output_format == OutputFormat.SUMMARY:
+        # The summary token has to agree with the exit code, and
+        # --engineering-only moves the exit code onto pure computational
+        # feasibility. Rendering the gated label in that mode printed
+        # INFEASIBLE beside exit 0 — the same renderer/verdict split the label
+        # was unified to remove, only inverted.
+        return _render_estimate_summary(envelope, engineering_only=engineering_only)
     return _ESTIMATE_RENDERERS[output_format](envelope)
 
 
@@ -571,6 +619,7 @@ def _build_scenario_result_envelope(
         population_document=mission_assets.population_document,
         obstacle_document=mission_assets.obstacle_document,
         wind_grid_document=mission_assets.wind_grid_document,
+        calibration_document=mission_assets.calibration_document,
     )
 
 
@@ -627,7 +676,52 @@ def _refuse_output_clobber(
 
 
 class OutputWriteError(OSError):
-    """Raised when the CLI cannot write rendered output."""
+    """Raised when the CLI cannot write rendered output.
+
+    Carries the destination and the operating system's own reason for refusing
+    it. A mistyped ``--output`` directory, a read-only mount and a full disk are
+    ordinary and operator-fixable, and collapsing all three into "unexpected
+    internal error" sent teams to the issue tracker instead of to their path.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        path: Path | None = None,
+        cause: OSError | None = None,
+        destination_is_unusable: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.path = path
+        self.cause = cause
+        # True when the requested destination could not be written at all, which
+        # is the operator's to fix. False when the bytes did land and only a
+        # property of the write could not be confirmed.
+        self.destination_is_unusable = destination_is_unusable
+
+    def to_context(self) -> dict[str, EstimatorContextValue]:
+        cause = self.cause
+        return {
+            "error_type": type(self).__name__,
+            # Deliberately not the "path"/"input_name" keys: those name the
+            # *input* a diagnostic blames, and every renderer reads them that
+            # way. An unwritable output is not a bad input file.
+            "output_path": str(self.path) if self.path is not None else None,
+            "stage": "output_write",
+            "os_error_type": type(cause).__name__ if cause is not None else None,
+            "errno": getattr(cause, "errno", None),
+            "os_error": _os_error_reason(cause) if cause is not None else None,
+        }
+
+
+def _os_error_reason(error: OSError) -> str:
+    """The operating system's own words for a failed write, never empty."""
+    return error.strerror or str(error) or type(error).__name__
+
+
+def _output_write_destination(output: Path | None) -> str:
+    return f"'{output}'" if output is not None else "standard output"
 
 
 _ROUTE_EXPORT_FORMATS: frozenset[OutputFormat] = frozenset(
@@ -653,10 +747,22 @@ def _write_output(rendered: str, output: Path | None) -> None:
         return
     except AtomicWriteDurabilityError as exc:
         raise OutputWriteError(
-            "Output was replaced, but filesystem durability could not be confirmed."
+            f"Output was written to {_output_write_destination(output)}, but "
+            "filesystem durability could not be confirmed.",
+            path=output,
+            cause=exc,
+            destination_is_unusable=False,
         ) from exc
     except OSError as exc:
-        raise OutputWriteError("Failed to write output.") from exc
+        raise OutputWriteError(
+            f"Failed to write output to {_output_write_destination(output)}: "
+            f"{_os_error_reason(exc)}.",
+            path=output,
+            cause=exc,
+            # Only a named --output path is the operator's to correct; a broken
+            # stdout is not something a different invocation would fix.
+            destination_is_unusable=output is not None,
+        ) from exc
 
 
 def _envelope_output_format(output_format: OutputFormat) -> OutputFormat:

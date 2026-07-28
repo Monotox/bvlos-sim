@@ -2,6 +2,7 @@
 
 from collections.abc import Iterable
 
+from bvlos_sim.adapters.operational_readiness import evaluate_operational_readiness
 from bvlos_sim.estimator.core.enums import (
     AssertionOutcome,
     EstimateStatus,
@@ -65,7 +66,38 @@ def _flight_time_field(total_time_s: float) -> str | None:
     return f"flight {minutes}m {seconds:02d}s"
 
 
-def _estimate_status_label(estimate: MissionEstimate) -> str:
+def operational_status_label(
+    estimate: MissionEstimate,
+    *,
+    engineering_only: bool = False,
+) -> str:
+    """Return the status token every estimate renderer must print.
+
+    ``docs/design.md`` makes "no renderer-dependent verdicts" a versioned
+    contract, but the summary line reported the raw estimator status while the
+    checklist card and the batch table applied the fail-closed readiness gate.
+    One mission therefore printed ``FEASIBLE`` through ``--format summary``,
+    ``Status: NO-GO`` through ``--format checklist`` and ``INFEASIBLE`` through
+    ``batch`` — all three exiting 10. The summary line is the one an operator
+    reads at the flight line, and it was the one claiming the mission was good
+    to go.
+
+    The token is the first whitespace-delimited field of the summary line so a
+    caller can compare it exactly. Substring matching is not safe here and
+    never was: ``"INFEASIBLE".find("FEASIBLE")`` succeeds, so a shell script
+    grepping for ``FEASIBLE`` reads every rejected mission as a pass. Take
+    ``line.split()[0]`` (``awk '{print $1}'``) and compare for equality.
+
+    ``engineering_only`` mirrors the non-operational analysis mode of
+    ``estimate`` and ``batch``: it reports the pure-physics status, which is
+    what those callers already gate their exit code on.
+    """
+    if (
+        estimate.status == EstimateStatus.SUCCESS
+        and not engineering_only
+        and not evaluate_operational_readiness(estimate).is_go
+    ):
+        return _ESTIMATE_STATUS_LABELS[EstimateStatus.INFEASIBLE]
     return _ESTIMATE_STATUS_LABELS.get(estimate.status, "ERROR")
 
 
@@ -103,11 +135,15 @@ def _rth_field(estimate: MissionEstimate) -> str | None:
     return None
 
 
-def format_estimate_summary(estimate: MissionEstimate) -> str:
+def format_estimate_summary(
+    estimate: MissionEstimate,
+    *,
+    engineering_only: bool = False,
+) -> str:
     """Format an estimate as a single summary line."""
     return _join_fields(
         (
-            _estimate_status_label(estimate),
+            operational_status_label(estimate, engineering_only=engineering_only),
             _reserve_margin_field(estimate.energy),
             _flight_time_field(estimate.total_time_s),
             _weather_field(estimate),

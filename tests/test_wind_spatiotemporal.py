@@ -6,7 +6,10 @@ from bvlos_sim.estimator import (
     SpatiotemporalWindProvider,
     estimate_mission_distance_time,
 )
-from bvlos_sim.estimator.environment.wind import wind_provider_id
+from bvlos_sim.estimator.environment.wind import (
+    WindCoverageUnavailable,
+    wind_provider_id,
+)
 from tests.helpers import make_mission, make_vehicle
 
 
@@ -141,21 +144,55 @@ def test_wind_interpolates_across_altitude() -> None:
     assert wind.wind_east_mps == pytest.approx(3.0)
 
 
-def test_wind_clamps_below_time_axis() -> None:
+@pytest.mark.parametrize(
+    ("lat", "lon", "altitude_m", "elapsed_s", "axis"),
+    [
+        (52.005, 4.005, 100.0, -100.0, "time_s"),
+        (52.005, 4.005, 100.0, 99999.0, "time_s"),
+        (53.0, 4.005, 100.0, 0.0, "lat"),
+        (52.005, 5.0, 100.0, 0.0, "lon"),
+        (52.005, 4.005, 99999.0, 0.0, "altitude_m"),
+    ],
+)
+def test_wind_outside_the_grid_fails_closed(
+    lat: float, lon: float, altitude_m: float, elapsed_s: float, axis: str
+) -> None:
+    """Clamping answered out-of-coverage queries with the nearest edge value.
+
+    A grid covering Kansas returned wind for a route over the Netherlands, so
+    the weather gate passed and the mission reported GO with no warnings.
+    Terrain and population already fail closed on the same question, and wind
+    is worse than either: energy, transit, divert and RTH all consume it before
+    the weather check runs.
+    """
     provider = _uniform_provider(east=5.0)
-    wind = provider.wind_at(52.005, 4.005, 100.0, -100.0)
+
+    with pytest.raises(WindCoverageUnavailable) as exc_info:
+        provider.wind_at(lat, lon, altitude_m, elapsed_s)
+
+    assert exc_info.value.axis == axis
+
+
+def test_wind_below_the_altitude_axis_still_clamps() -> None:
+    """The one axis that must not fail closed.
+
+    A forecast's lowest band is a height above ground, so takeoff, landing and
+    every ground state sit at or under altitude_m[0] by construction. Failing
+    closed there would reject every mission that leaves the ground.
+    """
+    provider = _uniform_provider(east=5.0)
+
+    wind = provider.wind_at(52.005, 4.005, -50.0, 0.0)
+
     assert wind.wind_east_mps == pytest.approx(5.0)
 
 
-def test_wind_clamps_above_time_axis() -> None:
-    provider = _uniform_provider(east=5.0)
-    wind = provider.wind_at(52.005, 4.005, 100.0, 99999.0)
-    assert wind.wind_east_mps == pytest.approx(5.0)
-
-
-def test_wind_clamps_outside_lat_lon_bounds() -> None:
+def test_a_query_exactly_on_an_axis_edge_is_inside_coverage() -> None:
+    """A grid fetched for the mission's own bounding box lands on its edges."""
     provider = _uniform_provider(east=2.0)
-    wind = provider.wind_at(53.0, 5.0, 100.0, 0.0)
+
+    wind = provider.wind_at(52.0, 4.0, 0.0, 0.0)
+
     assert wind.wind_east_mps == pytest.approx(2.0)
 
 

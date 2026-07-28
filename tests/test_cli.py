@@ -7,6 +7,8 @@ import pytest
 from typer.testing import CliRunner
 
 import bvlos_sim.adapters.cli_contract as cli_module
+import bvlos_sim.adapters.cli_support as cli_support
+from bvlos_sim.adapters.atomic_write import AtomicWriteDurabilityError
 from bvlos_sim.adapters.cli import CliExitCode, app
 from bvlos_sim.adapters.commands.estimate import _exit_code_for_result
 from bvlos_sim.adapters.envelope import RESULT_ENVELOPE_SCHEMA_VERSION
@@ -190,7 +192,9 @@ def test_cli_energy_infeasible_result_has_complete_result_validity(
     mission_path = tmp_path / "mission.yaml"
     vehicle_path = tmp_path / "vehicle.yaml"
     vehicle_payload = make_vehicle_payload()
-    vehicle_payload["energy"]["battery_capacity_wh"] = 50.0
+    # Must hold the whole 57.9 Wh mission and still land under the 25% floor,
+    # so the reserve branch is reached rather than INSUFFICIENT_ENERGY.
+    vehicle_payload["energy"]["battery_capacity_wh"] = 65.0
     _write_yaml(mission_path, make_mission_payload())
     _write_yaml(vehicle_path, vehicle_payload)
 
@@ -763,22 +767,99 @@ def test_cli_summary_format_missing_file_names_the_path(tmp_path: Path) -> None:
     assert str(missing) in result.stdout
 
 
-def test_cli_output_write_failure_falls_back_to_stdout_internal_error(
+def test_cli_summary_format_asset_load_error_names_the_path(tmp_path: Path) -> None:
+    """A missing asset must be as actionable as a missing mission file.
+
+    The asset handler builds a placeholder result to stand in for the estimate
+    that never ran, so the summary renderer stopped treating the run as an error
+    with a diagnostic and printed the bare ``ERROR   [ASSET_LOAD_ERROR]`` — no
+    path, no reason, and nothing on stderr either. summary is the format read at
+    the flight line and parsed by shell scripts.
+    """
+    mission_payload = make_mission_payload()
+    missing_geofence = tmp_path / "does-not-exist.geojson"
+    mission_payload.setdefault("assets", {})["geofences_file"] = str(missing_geofence)
+    mission_path = tmp_path / "mission.yaml"
+    vehicle_path = tmp_path / "vehicle.yaml"
+    _write_yaml(mission_path, mission_payload)
+    _write_yaml(vehicle_path, make_vehicle_payload())
+
+    summary = runner.invoke(
+        app,
+        ["estimate", str(mission_path), str(vehicle_path), "--format", "summary"],
+    )
+
+    assert summary.exit_code == int(CliExitCode.INVALID_INPUT)
+    assert summary.stdout.startswith("ERROR   [ASSET_LOAD_ERROR: geofences read (")
+    assert str(missing_geofence) in summary.stdout
+    assert "Unable to read geofence file." in summary.stdout
+
+    # The one line must not say less than the JSON envelope already knew.
+    as_json = runner.invoke(
+        app,
+        ["estimate", str(mission_path), str(vehicle_path), "--format", "json"],
+    )
+    diagnostic = json.loads(as_json.stdout)["diagnostics"][-1]
+    assert diagnostic["message"] in summary.stdout
+    assert diagnostic["context"]["path"] in summary.stdout
+
+
+def test_cli_summary_format_still_reports_a_computed_failure_plainly(
     tmp_path: Path,
-    monkeypatch,
 ) -> None:
+    """The asset-load branch must not rewrite ordinary feasibility failures.
+
+    Only a diagnostic that blames one named input file may replace the computed
+    line; a failure the estimator worked out for itself keeps its own fields.
+    """
+    mission_path = tmp_path / "mission.yaml"
+    vehicle_path = tmp_path / "vehicle.yaml"
+    _write_yaml(mission_path, make_mission_payload())
+    _write_yaml(vehicle_path, make_vehicle_payload())
+
+    computed = runner.invoke(
+        app,
+        ["estimate", str(mission_path), str(vehicle_path), "--format", "summary"],
+    )
+    assert not computed.stdout.startswith("ERROR")
+    assert "reserve " in computed.stdout
+    assert str(mission_path) not in computed.stdout
+
+    infeasible = runner.invoke(
+        app,
+        [
+            "estimate",
+            str(mission_path),
+            str(vehicle_path),
+            "--format",
+            "summary",
+            "--wind-layer",
+            "0:0:-100",
+        ],
+    )
+    assert infeasible.exit_code == int(CliExitCode.INFEASIBLE)
+    assert infeasible.stdout.startswith("INFEASIBLE   ")
+    assert "[WIND_TRIANGLE_NO_SOLUTION]" in infeasible.stdout
+    assert str(mission_path) not in infeasible.stdout
+
+
+def _fail_output_write(monkeypatch, error: Exception) -> None:
+    """Make the atomic output write fail the way a real filesystem would."""
+
+    def fail_replace(src: object, dst: object) -> None:
+        raise error
+
+    # Output writes are atomic (Ticket 104): inject the failure at the final
+    # os.replace, which is where _write_output's write path can now raise.
+    monkeypatch.setattr(os, "replace", fail_replace)
+
+
+def _run_estimate_to_output(tmp_path: Path, *extra: str) -> tuple:
     mission_path = tmp_path / "mission.yaml"
     vehicle_path = tmp_path / "vehicle.yaml"
     output_path = tmp_path / "report.json"
     _write_yaml(mission_path, make_mission_payload())
     _write_yaml(vehicle_path, make_vehicle_payload())
-
-    def fail_replace(src: object, dst: object) -> None:
-        raise OSError("disk full")
-
-    # Output writes are atomic (Ticket 104): inject the failure at the final
-    # os.replace, which is where _write_output's write path can now raise.
-    monkeypatch.setattr(os, "replace", fail_replace)
 
     result = runner.invoke(
         app,
@@ -788,14 +869,128 @@ def test_cli_output_write_failure_falls_back_to_stdout_internal_error(
             str(vehicle_path),
             "--output",
             str(output_path),
+            *extra,
         ],
     )
+    return result, output_path
 
-    assert result.exit_code == int(CliExitCode.INTERNAL_ERROR)
+
+def test_cli_output_write_failure_names_the_path_and_the_os_reason(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """A refused --output must not be reported as an estimator crash.
+
+    Every write failure used to collapse to exit 13 with "Unexpected internal
+    error while running estimator CLI" and a context of nothing but
+    ``{"error_type": "OutputWriteError"}``, so a read-only mount, a typo'd
+    directory and a full disk were indistinguishable from a genuine bug.
+    """
+    _fail_output_write(monkeypatch, PermissionError(13, "Permission denied"))
+
+    result, output_path = _run_estimate_to_output(tmp_path)
+
+    assert result.exit_code == int(CliExitCode.INVALID_INPUT)
     envelope = json.loads(result.stdout)
     assert envelope["status"] == "error"
-    assert envelope["diagnostics"][-1]["kind"] == "internal_error"
-    assert envelope["diagnostics"][-1]["context"] == {"error_type": "OutputWriteError"}
+    diagnostic = envelope["diagnostics"][-1]
+    assert str(output_path) in diagnostic["message"]
+    assert "Permission denied" in diagnostic["message"]
+    assert diagnostic["context"] == {
+        "error_type": "OutputWriteError",
+        "errno": 13,
+        "os_error": "Permission denied",
+        "os_error_type": "PermissionError",
+        "output_path": str(output_path),
+        "stage": "output_write",
+    }
+
+
+def test_cli_output_write_failure_summary_line_is_actionable(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    _fail_output_write(monkeypatch, OSError(28, "No space left on device"))
+
+    result, output_path = _run_estimate_to_output(tmp_path, "--format", "summary")
+
+    assert result.exit_code == int(CliExitCode.INVALID_INPUT)
+    assert "Unexpected internal error" not in result.stdout
+    assert str(output_path) in result.stdout
+    assert "No space left on device" in result.stdout
+
+
+def test_cli_unconfirmed_durability_stays_an_internal_error(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """The bytes landed; only crash durability is unconfirmed.
+
+    That is an adapter runtime failure, not an operator-fixable path, so it
+    keeps INTERNAL_ERROR while still naming the file it wrote.
+    """
+
+    def fail_durably(path: Path, text: str, **_kwargs: object) -> None:
+        raise AtomicWriteDurabilityError(f"Replaced {path}, but could not fsync")
+
+    monkeypatch.setattr(cli_support, "atomic_write_text", fail_durably)
+
+    result, output_path = _run_estimate_to_output(tmp_path)
+
+    assert result.exit_code == int(CliExitCode.INTERNAL_ERROR)
+    diagnostic = json.loads(result.stdout)["diagnostics"][-1]
+    assert str(output_path) in diagnostic["message"]
+    assert "durability could not be confirmed" in diagnostic["message"]
+
+
+# ---------------------------------------------------------------------------
+# Package surface
+# ---------------------------------------------------------------------------
+
+
+def test_importing_the_package_exposes_its_subpackages() -> None:
+    """``import bvlos_sim`` used to yield an empty namespace."""
+    import bvlos_sim
+
+    assert set(bvlos_sim.__all__) == {"adapters", "estimator", "schemas", "scripts"}
+    assert set(bvlos_sim.__all__) <= set(dir(bvlos_sim))
+    assert bvlos_sim.estimator.EstimateStatus is not None
+    assert bvlos_sim.schemas.MissionPlan is MissionPlan
+    with pytest.raises(AttributeError):
+        bvlos_sim.not_a_subpackage
+
+
+def test_importing_the_package_stays_lazy() -> None:
+    """The bare import is on every CLI invocation's path; keep it free."""
+    import subprocess
+    import sys
+
+    probe = (
+        "import sys; import bvlos_sim; "
+        "assert 'bvlos_sim.estimator' not in sys.modules; "
+        "assert 'pydantic' not in sys.modules; "
+        "bvlos_sim.estimator; "
+        "assert 'bvlos_sim.estimator' in sys.modules"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=Path(__file__).resolve().parents[1],
+        capture_output=True,
+        text=True,
+    )
+    assert completed.returncode == 0, completed.stderr
+
+
+def test_py_typed_marker_ships_in_the_package() -> None:
+    """Annotated signatures are invisible downstream without the marker."""
+    import tomllib
+
+    repo_root = Path(__file__).resolve().parents[1]
+    assert (repo_root / "bvlos_sim" / "py.typed").is_file()
+
+    pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text("utf-8"))
+    package_data = pyproject["tool"]["setuptools"]["package-data"]
+    assert "py.typed" in package_data["bvlos_sim"]
 
 
 # ---------------------------------------------------------------------------
@@ -1083,3 +1278,262 @@ def test_estimate_checklist_format_shows_mission_id(tmp_path: Path) -> None:
     assert result.exit_code == int(CliExitCode.INFEASIBLE)
     assert "## Pre-Flight Checklist: pipeline_demo_001" in result.output
     assert "Status: NO-GO" in result.output
+
+
+# ---------------------------------------------------------------------------
+# --calibration-traces: checking a profile's lineage at estimate time
+# ---------------------------------------------------------------------------
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+GO_MISSION = REPO_ROOT / "examples/missions/pipeline_demo_001_go.yaml"
+GO_VEHICLE = REPO_ROOT / "examples/vehicles/quadplane_v1_complete.yaml"
+GO_CALIBRATION = REPO_ROOT / "examples/calibration/quadplane_v1_calibration.json"
+GO_TRACE = REPO_ROOT / "examples/flight_logs/pipeline_demo_001_trace.json"
+
+_FORGED_DATASET = "ds-3-" + "de" * 32
+
+
+def _forged_calibration_payload() -> dict:
+    """A profile shaped exactly like fitter output and fitted from nothing."""
+    return {
+        "schema_version": "calibration-profile.v2",
+        "calibration_id": "quadplane_v1-calibration",
+        "base_vehicle_id": "quadplane_v1",
+        "provenance": {
+            "tool_version": "0.0.0",
+            "calibration_dataset_version": _FORGED_DATASET,
+            "source_trace_ids": ["flight-a", "flight-b", "flight-c"],
+            "validation_report_ids": [],
+        },
+        "parameters": [
+            {
+                "parameter": "cruise_power_w",
+                "fitted_value": 1.0,
+                "unit": "W",
+                "sample_count": 40,
+                "confidence_low": 1.0,
+                "confidence_high": 1.0,
+                "spread": 0.0,
+                "calibration_dataset_version": _FORGED_DATASET,
+                "applicable_conditions": [],
+                "derivation": "hand-written",
+            }
+        ],
+        "notes": [],
+    }
+
+
+def test_estimate_refuses_a_forged_calibration_once_its_traces_are_supplied(
+    tmp_path: Path,
+) -> None:
+    """The whole point: 1 W of cruise power stops reaching GO.
+
+    With the real trace alongside it, the run is refused as invalid input and
+    the message carries both digests so the operator can tell a wrong-traces
+    mistake from a bad profile. The neighbouring test pins the same refusal
+    when no traces are supplied.
+    """
+    forged_path = tmp_path / "forged.json"
+    _write_json(forged_path, _forged_calibration_payload())
+
+    result = runner.invoke(
+        app,
+        [
+            "estimate",
+            str(GO_MISSION),
+            str(GO_VEHICLE),
+            "--calibration",
+            str(forged_path),
+            "--calibration-traces",
+            str(GO_TRACE),
+        ],
+    )
+
+    assert result.exit_code == int(CliExitCode.INVALID_INPUT)
+    envelope = json.loads(result.stdout)
+    message = envelope["diagnostics"][0]["message"]
+    assert _FORGED_DATASET in message
+    assert (
+        "ds-1-133fb0b533b5ba7dcb4b35de037a786827b101d6eb3bb9c2796fb3d631257041"
+        in message
+    )
+    assert envelope["provenance"].get("calibration_lineage") is None
+
+
+def test_a_forgery_without_traces_earns_no_calibrated_credit(
+    tmp_path: Path,
+) -> None:
+    """Fitter-shaped metadata cannot substitute for source trace bytes.
+
+    The forged coefficients apply, and buy nothing: the run reports the lineage
+    as unverified and the readiness gate still blocks on
+    ENERGY_MODEL_UNCALIBRATED.
+    """
+    forged_path = tmp_path / "forged.json"
+    _write_json(forged_path, _forged_calibration_payload())
+
+    result = runner.invoke(
+        app,
+        [
+            "estimate",
+            str(GO_MISSION),
+            str(GO_VEHICLE),
+            "--calibration",
+            str(forged_path),
+        ],
+    )
+
+    assert result.exit_code == int(CliExitCode.INFEASIBLE)
+    envelope = json.loads(result.stdout)
+    lineage = envelope["provenance"]["calibration_lineage"]
+    assert lineage["state"] == "unverified"
+    assert lineage["source_traces"] is None
+    readiness = envelope["operational_readiness"]
+    assert readiness["is_go"] is False
+    assert "ENERGY_MODEL_UNCALIBRATED" in readiness["warning_codes"]
+
+
+def test_estimate_verifies_the_shipped_calibration_against_the_shipped_trace() -> None:
+    """The reference GO, earned with a lineage that was actually checked."""
+    result = runner.invoke(
+        app,
+        [
+            "estimate",
+            str(GO_MISSION),
+            str(GO_VEHICLE),
+            "--calibration",
+            str(GO_CALIBRATION),
+            "--calibration-traces",
+            str(GO_TRACE),
+            "--format",
+            "checklist",
+        ],
+    )
+
+    assert result.exit_code == int(CliExitCode.SUCCESS)
+    assert "Status: GO" in result.stdout
+
+
+def test_the_reference_calibration_without_traces_is_no_go_not_invalid_input() -> None:
+    """A valid profile supplied without an optional input is not invalid input.
+
+    It loads and applies; what it does not do is reach GO, because nothing
+    reproduced it.
+    """
+    result = runner.invoke(
+        app,
+        [
+            "estimate",
+            str(GO_MISSION),
+            str(GO_VEHICLE),
+            "--calibration",
+            str(GO_CALIBRATION),
+            "--format",
+            "checklist",
+        ],
+    )
+
+    assert result.exit_code == int(CliExitCode.INFEASIBLE)
+    assert "Status: NO-GO" in result.stdout
+    assert "ENERGY_MODEL_UNCALIBRATED" in result.stdout
+
+
+def test_estimate_rejects_a_genuine_dataset_id_with_a_substituted_fit(
+    tmp_path: Path,
+) -> None:
+    payload = json.loads(GO_CALIBRATION.read_text(encoding="utf-8"))
+    cruise = next(
+        parameter
+        for parameter in payload["parameters"]
+        if parameter["parameter"] == "cruise_power_w"
+    )
+    cruise["fitted_value"] = 1.0
+    forged_path = tmp_path / "copied-digest-forgery.json"
+    _write_json(forged_path, payload)
+
+    result = runner.invoke(
+        app,
+        [
+            "estimate",
+            str(GO_MISSION),
+            str(GO_VEHICLE),
+            "--calibration",
+            str(forged_path),
+            "--calibration-traces",
+            str(GO_TRACE),
+        ],
+    )
+
+    assert result.exit_code == int(CliExitCode.INVALID_INPUT)
+    assert "deterministic fitter reproduces" in result.stdout
+
+
+def test_direct_vehicle_yaml_cannot_copy_log_calibrated_credit(tmp_path: Path) -> None:
+    payload = yaml.safe_load(GO_VEHICLE.read_text(encoding="utf-8"))
+    payload["calibration_status"] = "log_calibrated"
+    payload["energy_calibration"] = {
+        "calibration_id": "quadplane_v1-calibration",
+        "calibration_dataset_version": (
+            "ds-1-133fb0b533b5ba7dcb4b35de037a786827b101d6eb3bb9c2796fb3d631257041"
+        ),
+        "source_trace_ids": ["pipeline-demo-001-obs"],
+        "fitted_energy_parameters": ["climb_power_w", "cruise_power_w"],
+    }
+    vehicle_path = tmp_path / "forged-vehicle.yaml"
+    _write_yaml(vehicle_path, payload)
+
+    result = runner.invoke(
+        app,
+        ["estimate", str(GO_MISSION), str(vehicle_path)],
+    )
+
+    assert result.exit_code == int(CliExitCode.INFEASIBLE)
+    envelope = json.loads(result.stdout)
+    codes = {warning["code"] for warning in envelope["result"]["warnings"]}
+    assert "ENERGY_MODEL_UNCALIBRATED" in codes
+
+
+def test_estimate_refuses_calibration_traces_without_a_calibration() -> None:
+    """Ignoring them would answer a request to check with silence."""
+    result = runner.invoke(
+        app,
+        [
+            "estimate",
+            str(GO_MISSION),
+            str(GO_VEHICLE),
+            "--calibration-traces",
+            str(GO_TRACE),
+        ],
+    )
+
+    assert result.exit_code == int(CliExitCode.INVALID_INPUT)
+    assert "--calibration-traces needs --calibration" in result.output
+
+
+def test_estimate_validate_only_reports_unreadable_calibration_traces(
+    tmp_path: Path,
+) -> None:
+    """A trace file that will not parse is named against its own path."""
+    broken = tmp_path / "broken_trace.json"
+    broken.write_text("{", encoding="utf-8")
+
+    result = runner.invoke(
+        app,
+        [
+            "estimate",
+            str(GO_MISSION),
+            str(GO_VEHICLE),
+            "--calibration",
+            str(GO_CALIBRATION),
+            "--calibration-traces",
+            str(broken),
+            "--validate-only",
+            "--validate-format",
+            "json",
+        ],
+    )
+
+    assert result.exit_code == int(CliExitCode.INVALID_INPUT)
+    files = json.loads(result.stdout)["files"]
+    trace_check = next(f for f in files if f["role"] == "calibration-trace")
+    assert trace_check["ok"] is False

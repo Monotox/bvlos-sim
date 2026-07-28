@@ -1050,3 +1050,53 @@ def test_batch_output_dir_tolerates_a_leftover_temp_file(tmp_path: Path) -> None
     assert result.exit_code == 0, result.output
     assert (out_dir / "e1.json").exists()
     assert not (out_dir / ".e1.json.abc123.tmp").exists()
+
+
+def test_batch_and_summary_agree_on_the_same_mission(tmp_path: Path) -> None:
+    """One mission read FEASIBLE through summary and INFEASIBLE through batch.
+
+    ``batch`` applied the fail-closed readiness gate to its status label and
+    ``estimate --format summary`` did not, so the demo mission — whose
+    checklist prints ``Status: NO-GO`` — came out of the two commands with
+    opposite verdicts while both exited 10. Both renderers now take the label
+    from one shared function, so there is nothing left to drift apart.
+    """
+    manifest = _write_manifest(
+        tmp_path,
+        'format_version: "batch.v1"\n'
+        f"runs:\n  - {{id: demo, mission: {_DEMO_MISSION}, vehicle: {_DEMO_VEHICLE}}}\n",
+    )
+
+    batch = _runner.invoke(app, ["batch", str(manifest), "--format", "csv"])
+    summary = _runner.invoke(
+        app,
+        [
+            "estimate",
+            str(_DEMO_MISSION),
+            str(_DEMO_VEHICLE),
+            "--format",
+            "summary",
+        ],
+    )
+
+    batch_status = batch.stdout.strip().splitlines()[-1].split(",")[1]
+    summary_status = summary.stdout.strip().split()[0]
+
+    assert batch_status == summary_status == "INFEASIBLE"
+    assert batch.exit_code == summary.exit_code == int(CliExitCode.INFEASIBLE)
+
+
+def test_batch_and_summary_agree_under_engineering_only(tmp_path: Path) -> None:
+    """The non-operational mode must stay consistent between the two as well."""
+    manifest = _write_manifest(
+        tmp_path,
+        'format_version: "batch.v1"\n'
+        f"runs:\n  - {{id: demo, mission: {_DEMO_MISSION}, vehicle: {_DEMO_VEHICLE}}}\n",
+    )
+
+    batch = _runner.invoke(
+        app, ["batch", str(manifest), "--format", "csv", "--engineering-only"]
+    )
+
+    assert batch.stdout.strip().splitlines()[-1].split(",")[1] == "FEASIBLE"
+    assert batch.exit_code == int(CliExitCode.SUCCESS)

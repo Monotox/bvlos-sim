@@ -19,14 +19,16 @@ then leaves the energy model uncalibrated rather than appearing to answer it.
 
 from __future__ import annotations
 
-import math
 import json
+import math
+from collections.abc import Collection
 from dataclasses import dataclass
 from hashlib import sha256
 
 from bvlos_sim.adapters.phase_segmentation import CLIMB_VERT_RATE_MPS, LOITER_SPEED_MPS
 from bvlos_sim.schemas.calibration import (
     CALIBRATION_PROFILE_SCHEMA_VERSION,
+    MIN_ENERGY_SAMPLE_COUNT,
     CalibratedParameter,
     CalibratedParameterName,
     CalibrationProfile,
@@ -52,6 +54,32 @@ class CalibrationInput:
 
     trace: NormalizedFlightTrace
     segments: PhaseSegmentResult
+
+
+class DuplicateCalibrationTraceError(ValueError):
+    """The same trace_id was supplied more than once to one fit."""
+
+    def __init__(self, trace_id: str) -> None:
+        super().__init__(
+            f"flight trace_id {trace_id!r} was supplied more than once; "
+            "counting one flight repeatedly would inflate sample_count and "
+            "silently overweight it in the fit"
+        )
+        self.trace_id = trace_id
+
+
+def require_unique_trace_ids(trace_ids: Collection[str]) -> None:
+    """Reject duplicate trace identities before fitting or hashing a dataset."""
+    seen: set[str] = set()
+    for trace_id in trace_ids:
+        if trace_id in seen:
+            raise DuplicateCalibrationTraceError(trace_id)
+        seen.add(trace_id)
+
+
+def require_unique_calibration_traces(inputs: Collection[CalibrationInput]) -> None:
+    """Reject duplicate ``CalibrationInput`` trace identities."""
+    require_unique_trace_ids([item.trace.trace_id for item in inputs])
 
 
 @dataclass(frozen=True)
@@ -90,8 +118,9 @@ def fit_calibration_profile(
     """Fit a calibration profile from a base vehicle and observed flights.
 
     Raises ValueError if any input's segmentation describes a different trace
-    than its paired trace (mirrors the validation trace-id guard).
+    than its paired trace, or if a trace identity is repeated.
     """
+    require_unique_calibration_traces(inputs)
     for item in inputs:
         if item.segments.trace_id != item.trace.trace_id:
             raise ValueError(
@@ -99,8 +128,8 @@ def fit_calibration_profile(
                 f"trace_id ({item.trace.trace_id})"
             )
 
-    trace_ids = sorted({item.trace.trace_id for item in inputs})
-    dataset_version = _dataset_version(inputs)
+    trace_ids = sorted(item.trace.trace_id for item in inputs)
+    version = dataset_version(inputs)
 
     notes: list[str] = []
     parameters: list[CalibratedParameter] = []
@@ -114,7 +143,7 @@ def fit_calibration_profile(
         _fit_climb_power,
         _fit_descent_power,
     ):
-        parameter = fit(inputs, dataset_version, notes)
+        parameter = fit(inputs, version, notes)
         if parameter is not None:
             parameters.append(parameter)
 
@@ -126,7 +155,7 @@ def fit_calibration_profile(
         base_vehicle_id=vehicle.vehicle_id,
         provenance=CalibrationProvenance(
             tool_version=tool_version,
-            calibration_dataset_version=dataset_version,
+            calibration_dataset_version=version,
             source_trace_ids=trace_ids,
             validation_report_ids=sorted(validation_report_ids or []),
         ),
@@ -322,6 +351,18 @@ def _fit_phase_power(
     stats = _SampleStats.of(samples)
     if stats is None:
         notes.append(missing_note)
+        return None
+    if stats.count < MIN_ENERGY_SAMPLE_COUNT:
+        # The apply path refuses an energy coefficient resting on fewer samples
+        # than this, so emitting one would hand the operator a profile this same
+        # tool declines to load. A lone reading has no spread to report and
+        # nothing to average, so it is reported as unfittable like any other
+        # coefficient the data cannot support.
+        notes.append(
+            f"{parameter.value} not fit: {stats.count} usable power sample(s) in "
+            f"this phase, fewer than the {MIN_ENERGY_SAMPLE_COUNT} an energy fit "
+            "needs."
+        )
         return None
 
     altitudes = [record.alt_amsl_m for record in records if record.alt_amsl_m is not None]
@@ -559,8 +600,19 @@ def _altitude_band(altitudes: list[float]) -> str:
     return f"AMSL band {min(altitudes):.1f} to {max(altitudes):.1f} m"
 
 
-def _dataset_version(inputs: list[CalibrationInput]) -> str:
-    """Hash complete trace and segmentation content, independent of input order."""
+def dataset_version(inputs: list[CalibrationInput]) -> str:
+    """Hash complete trace and segmentation content, independent of input order.
+
+    Public because a consumer holding the traces can re-derive the identifier a
+    profile claims and find out whether the profile really was fitted from them
+    — see ``adapters.calibration.io.verify_calibration_dataset``. Both sides
+    must call *this* function: a second implementation of the canonicalisation
+    would drift and start reporting genuine profiles as forgeries.
+
+    Changing the payload shape or the ``format`` tag invalidates every dataset
+    identifier ever written, so it is a breaking change to the artifact, not an
+    implementation detail.
+    """
     canonical_items = sorted(
         json.dumps(
             {
@@ -588,7 +640,44 @@ def _dataset_version(inputs: list[CalibrationInput]) -> str:
     return f"ds-{len(inputs)}-{digest}"
 
 
+def fitted_parameters_sha256(parameters: Collection[CalibratedParameter]) -> str:
+    """Hash canonical fitted parameter records, independent of list order.
+
+    Dataset provenance alone binds a profile to input traces but not its output:
+    an author could copy a genuine dataset id and replace ``cruise_power_w`` with
+    1 W. Verification refits the traces and compares this digest for the claimed
+    and reproduced records, binding every applied value and its supporting
+    statistics to the deterministic fitter output.
+    """
+    canonical_records = sorted(
+        json.dumps(
+            parameter.model_dump(mode="json"),
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+            allow_nan=False,
+        )
+        for parameter in parameters
+    )
+    payload = json.dumps(
+        {
+            "format": "calibration-parameters.v1",
+            "records": canonical_records,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+    )
+    return sha256(payload.encode("utf-8")).hexdigest()
+
+
 __all__ = [
     "CalibrationInput",
+    "DuplicateCalibrationTraceError",
+    "dataset_version",
+    "fitted_parameters_sha256",
     "fit_calibration_profile",
+    "require_unique_calibration_traces",
+    "require_unique_trace_ids",
 ]

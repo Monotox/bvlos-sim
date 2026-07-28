@@ -1,6 +1,7 @@
 """GeoJSON adapter for static geofence inputs."""
 
 from dataclasses import dataclass
+from math import isfinite
 from pathlib import Path
 
 from pydantic import ValidationError
@@ -26,6 +27,8 @@ _SUPPORTED_ROOT_GEOMETRIES = {
 }
 _TIME_WINDOW_PROPERTY_NAMES = ("active_from", "active_until", "recurrence")
 _ALTITUDE_PROPERTY_NAMES = ("floor_m", "ceiling_m")
+_AIRSPACE_CLASS_PROPERTY_NAME = "airspace_class"
+_AIRSPACE_CLASS_SOURCE_SCOPE_PROPERTY_NAME = "airspace_class_source_scope"
 
 
 @dataclass(frozen=True)
@@ -130,7 +133,73 @@ def _zone_properties(
             if name in entry.properties
         }
     )
+    if _AIRSPACE_CLASS_PROPERTY_NAME in entry.properties:
+        airspace_class = _parse_airspace_class_property(
+            entry.properties[_AIRSPACE_CLASS_PROPERTY_NAME],
+            entry=entry,
+            path=path,
+            document=document,
+        )
+        if airspace_class is not None:
+            properties[_AIRSPACE_CLASS_PROPERTY_NAME] = airspace_class
+    if _AIRSPACE_CLASS_SOURCE_SCOPE_PROPERTY_NAME in entry.properties:
+        source_scope = entry.properties[_AIRSPACE_CLASS_SOURCE_SCOPE_PROPERTY_NAME]
+        if not isinstance(source_scope, dict):
+            raise _invalid_geometry_error(
+                "GeoJSON geofence airspace_class_source_scope must be an object.",
+                path,
+                GeofenceLoadStage.SCHEMA_VALIDATION,
+                {
+                    "feature_index": entry.index,
+                    "property": _AIRSPACE_CLASS_SOURCE_SCOPE_PROPERTY_NAME,
+                    "value_type": type(source_scope).__name__,
+                },
+                document,
+            )
+        properties["metadata"] = {
+            _AIRSPACE_CLASS_SOURCE_SCOPE_PROPERTY_NAME: source_scope
+        }
     return properties
+
+
+def _parse_airspace_class_property(
+    value: object,
+    *,
+    entry: GeoJsonEntry,
+    path: Path,
+    document: InputDocument,
+) -> str | None:
+    """Return the recorded airspace class label, or None when the source had none.
+
+    ``fetch_geofences.py`` writes this alongside ``kind`` so a reader can still
+    tell a Class D control zone from a prohibited area after both were mapped to
+    ``forbidden``. Dropping it here is what left the SORA Air Risk Class picking
+    its row from an operator boolean while the airspace data sat unread in the
+    file, so it is carried through to the zone.
+
+    A non-string value is refused rather than coerced. openAIP transmits
+    ``icaoClass`` and ``type`` as integer enums, and ``str(3)`` cannot be told
+    apart from Class D or a prohibited area; accepting it would put a number
+    where a class letter belongs and read as a class nothing recorded.
+    """
+
+    if not isinstance(value, str):
+        raise _invalid_geometry_error(
+            "GeoJSON geofence airspace_class must be a decoded class or area "
+            "type label, not a raw source enum value.",
+            path,
+            GeofenceLoadStage.SCHEMA_VALIDATION,
+            {
+                "feature_index": entry.index,
+                "property": _AIRSPACE_CLASS_PROPERTY_NAME,
+                "value_type": type(value).__name__,
+            },
+            document,
+        )
+    label = value.strip().upper()
+    # The fetcher writes "" when the source recorded no class at all; that is an
+    # absent label, not a zone whose class is the empty string.
+    return label or None
 
 
 def _parse_altitude_property(
@@ -153,7 +222,23 @@ def _parse_altitude_property(
             },
             document,
         )
-    return float(value)
+    altitude_m = float(value)
+    # A non-finite bound disarms the zone rather than failing: every altitude
+    # comparison against NaN is False, so the zone reads as inactive at every
+    # altitude and a forbidden zone straddling the route stops blocking.
+    if not isfinite(altitude_m):
+        raise _invalid_geometry_error(
+            "GeoJSON geofence altitude properties must be finite.",
+            path,
+            GeofenceLoadStage.SCHEMA_VALIDATION,
+            {
+                "feature_index": entry.index,
+                "property": property_name,
+                "value": str(altitude_m),
+            },
+            document,
+        )
+    return altitude_m
 
 
 def _parse_kind(

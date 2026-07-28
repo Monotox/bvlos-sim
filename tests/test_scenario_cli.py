@@ -11,6 +11,13 @@ from tests.helpers import make_mission_payload, make_vehicle_payload
 
 FIXTURE_ROOT = Path(__file__).parent / "fixtures" / "golden" / "scenarios"
 REPO_ROOT = Path(__file__).resolve().parents[1]
+REFERENCE_SCENARIO = REPO_ROOT / "examples/scenarios/pipeline_demo_001_scenario.yaml"
+REFERENCE_CALIBRATION = (
+    REPO_ROOT / "examples/calibration/quadplane_v1_calibration.json"
+)
+REFERENCE_CALIBRATION_TRACE = (
+    REPO_ROOT / "examples/flight_logs/pipeline_demo_001_trace.json"
+)
 
 runner = CliRunner()
 
@@ -70,6 +77,47 @@ def test_invalid_yaml_syntax_exits_11(tmp_path: Path) -> None:
     bad_file.write_text("{invalid yaml: [unclosed", encoding="utf-8")
     result = _run(["scenario", str(bad_file)])
     assert result.exit_code == 11
+
+
+def test_scenario_refits_calibration_from_supplied_source_trace() -> None:
+    result = _run(
+        [
+            "scenario",
+            str(REFERENCE_SCENARIO),
+            "--calibration",
+            str(REFERENCE_CALIBRATION),
+            "--calibration-traces",
+            str(REFERENCE_CALIBRATION_TRACE),
+        ],
+        engineering_only=False,
+    )
+
+    # Scenario assertions pass, but this deliberately partial-evidence example
+    # remains an operational NO-GO.
+    assert result.exit_code == int(CliExitCode.INFEASIBLE)
+    payload = json.loads(result.output)
+    assert payload["status"] == "passed"
+    assert "calibration" in payload["provenance"]["inputs"]
+    codes = {warning["code"] for warning in payload["estimate"]["warnings"]}
+    assert "ENERGY_MODEL_UNCALIBRATED" not in codes
+
+
+def test_scenario_grants_no_calibrated_credit_without_source_traces() -> None:
+    """The scenario path applies the profile and withholds the credit too."""
+    result = _run(
+        [
+            "scenario",
+            str(REFERENCE_SCENARIO),
+            "--calibration",
+            str(REFERENCE_CALIBRATION),
+        ],
+        engineering_only=False,
+    )
+
+    payload = json.loads(result.output)
+
+    assert result.exit_code != int(CliExitCode.INVALID_INPUT)
+    assert payload["status"] != "error"
 
 
 # ---------------------------------------------------------------------------

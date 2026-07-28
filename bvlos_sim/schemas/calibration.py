@@ -12,14 +12,17 @@ Kinematics fitted since v1: ``cruise_speed_mps``, ``climb_rate_mps``,
 (``hover_power_w``, ``cruise_power_w``, ``climb_power_w``, ``descent_power_w``),
 fitted from observed battery current and voltage.
 
-Only the energy coefficients answer ``ENERGY_MODEL_UNCALIBRATED``. A profile
-carrying kinematics alone is still useful, but it leaves the energy model
-uncalibrated and must not clear that warning — see
+Only the energy coefficients answer ``ENERGY_MODEL_UNCALIBRATED``, and the gate
+requires at least ``cruise_power_w`` because every moving mission uses it or
+falls back to it. A profile carrying kinematics alone is still useful, but it
+leaves the energy model uncalibrated and must not clear that warning — see
 ``bvlos_sim.adapters.calibration.apply``.
 """
 
 from __future__ import annotations
 
+from collections.abc import Collection
+from dataclasses import dataclass
 from enum import StrEnum
 from typing import Literal
 
@@ -77,10 +80,67 @@ ENERGY_PARAMETER_NAMES = frozenset(
     if section == ENERGY_SECTION
 )
 
+#: Energy coefficients a profile must carry before it may claim the vehicle's
+#: energy model was fitted. ``cruise_power_w`` is the only one the estimator
+#: needs on every mission: ``execution.energy._validate_energy_model`` fails the
+#: run outright when it is missing, and every phase resolver that has no
+#: coefficient of its own falls back to it. Fitting some other phase and leaving
+#: cruise on a placeholder answers the warning for no mission that moves.
+#:
+#: Two wider rules were measured against the shipped reference mission first,
+#: both on the calibrated vehicle, and both rejected:
+#:
+#: * *every declared energy coefficient* — the reference vehicle declares a
+#:   placeholder ``hover_power_w`` that the reference profile's own notes report
+#:   as unfittable, so no shipped input could satisfy it.
+#: * *every energy coefficient the mission consumes* — perturbing each
+#:   post-calibration coefficient in turn and diffing the whole result envelope
+#:   shows the reference mission consumes ``cruise_power_w``, ``climb_power_w``
+#:   **and** ``descent_power_w``: its RTL leg descends 120 m and the vehicle
+#:   declares ``descent_power_w`` explicitly, so that descent is billed against a
+#:   placeholder the shipped profile does not fit. The rule would put the
+#:   reference GO out of reach of the shipped calibration.
+#:
+#: So partial coverage still clears the warning, and a mission whose energy leans
+#: on an unfitted phase is not distinguished from one whose energy does not.
+#: That is a known gap, not an oversight.
+REQUIRED_ENERGY_CALIBRATION_PARAMETERS = frozenset(
+    {CalibratedParameterName.CRUISE_POWER_W}
+)
+
+#: Fewest observations an energy fit may rest on. A single reading has no spread
+#: to report and nothing to average, so it is a sample, not a fit. The floor sits
+#: at two because the shipped reference profile fits ``cruise_power_w`` from two
+#: transit records; raising it would reject the fitter's own output.
+MIN_ENERGY_SAMPLE_COUNT = 2
+
+#: Shape ``adapters.calibration.fitter.dataset_version`` gives the dataset
+#: identifier: ``ds-<input count>-<sha256 hex>``.
+#:
+#: Matching this is a plausibility rule on the *string*, and it is not
+#: verification: a well-formed identifier is evidence that the file is shaped
+#: like fitter output, not evidence that the traces exist or that the fitted
+#: values came from them. Re-deriving the digest is what settles that, and it
+#: needs the traces — ``adapters.calibration.io.verify_calibration_dataset``
+#: does it when a caller supplies them.
+CALIBRATION_DATASET_VERSION_PATTERN = r"^ds-[1-9][0-9]*-[0-9a-f]{64}$"
+
 
 def parameter_section(parameter: CalibratedParameterName) -> str:
     """Return the vehicle profile section ``parameter`` overrides."""
     return _PARAMETER_SECTIONS[parameter]
+
+
+def energy_calibration_gap(
+    fitted: Collection[CalibratedParameterName],
+) -> list[CalibratedParameterName]:
+    """Return the required energy coefficients ``fitted`` does not cover.
+
+    Empty means the fit answers ``ENERGY_MODEL_UNCALIBRATED``. See
+    ``REQUIRED_ENERGY_CALIBRATION_PARAMETERS`` for what the rule covers and what
+    it deliberately does not.
+    """
+    return sorted(REQUIRED_ENERGY_CALIBRATION_PARAMETERS - set(fitted))
 
 
 class CalibratedParameter(BaseModel):
@@ -94,7 +154,10 @@ class CalibratedParameter(BaseModel):
     under so a consumer can judge whether it transfers.
     """
 
-    model_config = ConfigDict(extra="forbid")
+    # The canonical digest deliberately refuses NaN/Infinity. Reject them at
+    # the schema boundary so a hostile profile becomes a named input error
+    # instead of leaking ``ValueError: Out of range float values`` from hashing.
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     parameter: CalibratedParameterName = Field(
         description="Calibrated parameter, named for the vehicle field it overrides."
@@ -167,6 +230,216 @@ class CalibrationProvenance(BaseModel):
     )
 
 
+class EnergyCalibrationEvidence(BaseModel):
+    """The artifact a vehicle points at when it claims ``log_calibrated``.
+
+    ``calibration_status`` names a claim; this records the artifact identity the
+    claim refers to. Both are serializable and therefore author-controlled. The
+    estimator grants operational credit only when a separate runtime-only
+    ``VerifiedCalibration`` reproduces these fields and the current coefficient
+    values from supplied trace documents.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    calibration_id: str = Field(
+        min_length=1,
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]*$",
+        description="calibration_id of the profile that produced the fitted values.",
+    )
+    calibration_dataset_version: str = Field(
+        min_length=1,
+        description=(
+            "calibration_dataset_version the fitted energy coefficients were "
+            "derived under, copied from the profile's provenance."
+        ),
+    )
+    source_trace_ids: list[str] = Field(
+        min_length=1,
+        description="trace_ids of the NormalizedFlightTraces the fit consumed, sorted.",
+    )
+    fitted_energy_parameters: list[CalibratedParameterName] = Field(
+        min_length=1,
+        description=(
+            "Energy coefficients the profile actually fitted, sorted. Coefficients "
+            "absent here are still whatever the base vehicle declared."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _fitted_energy_parameters_are_energy_and_sorted(self) -> EnergyCalibrationEvidence:
+        not_energy = sorted(
+            parameter.value
+            for parameter in self.fitted_energy_parameters
+            if parameter not in ENERGY_PARAMETER_NAMES
+        )
+        if not_energy:
+            raise ValueError(
+                "fitted_energy_parameters may only name energy coefficients; "
+                f"{', '.join(not_energy)} " + ("are" if len(not_energy) > 1 else "is")
+                + " not one"
+            )
+        values = [parameter.value for parameter in self.fitted_energy_parameters]
+        if len(set(values)) != len(values):
+            raise ValueError("fitted_energy_parameters must not repeat a coefficient")
+        if values != sorted(values):
+            raise ValueError("fitted_energy_parameters must be sorted by name")
+        return self
+
+
+class CalibrationLineageState(StrEnum):
+    """Whether this run reproduced the profile it applied.
+
+    ``VERIFIED`` means the traces were supplied, their dataset and source ids
+    were recomputed, and the deterministic fitter reproduced the profile's
+    canonical parameters. ``UNVERIFIED`` means a profile was applied without
+    its traces, so its coefficients are in use but its origin is unproven.
+
+    Refusing to load an unverified profile was the alternative, and it is the
+    wrong shape twice over: a schema-valid profile supplied without an optional
+    input is not invalid input, and this module already answers an unprovable
+    claim with a warning that blocks GO rather than with a refusal — that is
+    what ``manufacturer_derived`` does. Unverified coefficients therefore apply
+    and leave the vehicle short of ``log_calibrated``, so
+    ENERGY_MODEL_UNCALIBRATED blocks the operational verdict until either the
+    traces arrive or the operator acknowledges the code on the record.
+    """
+
+    VERIFIED = "verified"
+    UNVERIFIED = "unverified"
+
+
+class CalibrationSourceTrace(BaseModel):
+    """One normalized trace document whose bytes participated in verification.
+
+    ``document_sha256`` identifies the exact JSON/YAML document supplied to the
+    verifier. ``raw_log_sha256`` is copied from the normalized trace and remains
+    an assertion until the raw log bytes are supplied and checked separately.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    trace_id: str = Field(
+        min_length=1,
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]*$",
+    )
+    document_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    raw_log_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class CalibrationLineage(BaseModel):
+    """What a result artifact can honestly say about a calibration's origin.
+
+    A reader of a result envelope could previously not tell a profile fitted
+    from real flights from one typed by hand, because both produce the same
+    ``log_calibrated`` vehicle and the same silence. This records which of the
+    two checks actually ran, so "not checked" is stated rather than implied.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    state: CalibrationLineageState = Field(
+        description=(
+            "verified: supplied traces reproduced the dataset, trace ids, and "
+            "deterministic fitted parameter records. unverified: the profile "
+            "was applied without its traces and nothing reproduced it."
+        )
+    )
+    calibration_dataset_version: str = Field(
+        min_length=1,
+        description=(
+            "Dataset identifier the profile carries. When state is verified "
+            "this is also the identifier recomputed from the supplied traces; "
+            "when it is unverified this is the profile's unchecked claim."
+        ),
+    )
+    fitted_parameters_sha256: str | None = Field(
+        default=None,
+        pattern=r"^[0-9a-f]{64}$",
+        description=(
+            "Digest of the canonical parameter records reproduced by the fitter. "
+            "Present only when state is verified: there is nothing to record "
+            "when no reproduction ran."
+        ),
+    )
+    source_traces: list[CalibrationSourceTrace] | None = Field(
+        default=None,
+        min_length=1,
+        description=(
+            "Exact normalized trace documents supplied to verification, sorted "
+            "by trace id and document digest. Present only when state is "
+            "verified."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def validate_state_evidence(self) -> "CalibrationLineage":
+        """Keep the evidence fields and the state from contradicting each other.
+
+        A lineage claiming ``verified`` with nothing reproduced, or
+        ``unverified`` while carrying reproduction digests, would be a worse
+        artifact than the silence this record replaced.
+        """
+        verified = self.state is CalibrationLineageState.VERIFIED
+        has_evidence = (
+            self.fitted_parameters_sha256 is not None and self.source_traces is not None
+        )
+        if verified and not has_evidence:
+            raise ValueError(
+                "a verified lineage requires fitted_parameters_sha256 and "
+                "source_traces"
+            )
+        if not verified and (
+            self.fitted_parameters_sha256 is not None or self.source_traces is not None
+        ):
+            raise ValueError(
+                "an unverified lineage must not carry reproduction evidence"
+            )
+        return self
+
+@dataclass(frozen=True)
+class VerifiedCalibration:
+    """Runtime-only proof that the current fitter reproduced a profile.
+
+    This object is deliberately not a Pydantic model and is not part of any
+    vehicle file. The calibration I/O verifier creates it only after supplied
+    trace documents reproduce the dataset id, declared trace ids, and canonical
+    fitted parameter records. Estimator code treats serialized provenance as a
+    claim and this object as the fact that the check ran.
+    """
+
+    calibration_id: str
+    base_vehicle_id: str
+    calibration_dataset_version: str
+    fitted_parameters_sha256: str
+    source_traces: tuple[tuple[str, str, str], ...]
+    fitted_energy_values: tuple[tuple[CalibratedParameterName, float], ...]
+
+    @property
+    def state(self) -> CalibrationLineageState:
+        return CalibrationLineageState.VERIFIED
+
+    @property
+    def source_trace_ids(self) -> tuple[str, ...]:
+        return tuple(trace_id for trace_id, _document_sha, _raw_sha in self.source_traces)
+
+    def public_lineage(self) -> CalibrationLineage:
+        """Return the serializable audit record for this runtime proof."""
+        return CalibrationLineage(
+            state=CalibrationLineageState.VERIFIED,
+            calibration_dataset_version=self.calibration_dataset_version,
+            fitted_parameters_sha256=self.fitted_parameters_sha256,
+            source_traces=[
+                CalibrationSourceTrace(
+                    trace_id=trace_id,
+                    document_sha256=document_sha256,
+                    raw_log_sha256=raw_log_sha256,
+                )
+                for trace_id, document_sha256, raw_log_sha256 in self.source_traces
+            ],
+        )
+
+
 class CalibrationProfile(BaseModel):
     """Versioned, deterministic calibration artifact layered on a base vehicle.
 
@@ -205,14 +478,23 @@ class CalibrationProfile(BaseModel):
 
 
 __all__ = [
+    "CALIBRATION_DATASET_VERSION_PATTERN",
     "CALIBRATION_PROFILE_SCHEMA_VERSION",
     "ENERGY_PARAMETER_NAMES",
     "ENERGY_SECTION",
+    "MIN_ENERGY_SAMPLE_COUNT",
     "PERFORMANCE_SECTION",
+    "REQUIRED_ENERGY_CALIBRATION_PARAMETERS",
     "SUPPORTED_CALIBRATION_PROFILE_SCHEMA_VERSIONS",
     "CalibratedParameter",
     "CalibratedParameterName",
+    "CalibrationLineage",
+    "CalibrationLineageState",
     "CalibrationProfile",
     "CalibrationProvenance",
+    "CalibrationSourceTrace",
+    "EnergyCalibrationEvidence",
+    "VerifiedCalibration",
+    "energy_calibration_gap",
     "parameter_section",
 ]

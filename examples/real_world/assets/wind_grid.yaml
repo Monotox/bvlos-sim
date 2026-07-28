@@ -1,8 +1,13 @@
 axes:
   time_s: [0, 3600, 7200, 10800]
   altitude_m: [450.0, 520.0, 560.0, 620.0]
-  lat: [47.049999, 47.050001]
-  lon: [8.299999, 8.300001]
+  # The field is one Open-Meteo sample held constant over the box (see
+  # metadata.spatial_model), so the axes declare the area that sample is being
+  # applied to rather than a resolved grid. They must enclose the route and
+  # every landing zone a divert can reach; widening them changes no interpolated
+  # value, because every cell in a slice is the same vector.
+  lat: [46.90, 47.20]
+  lon: [8.20, 8.41]
 values:
 - - - - &id001 [-0.6962, 2.5983]
       - *id001

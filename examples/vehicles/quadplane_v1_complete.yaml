@@ -44,6 +44,11 @@ energy:
   cruise_power_w: 450.0
   hover_power_w: 1200.0
   climb_power_w: 1500.0
+  # A powered descent on the lift rotors, so it belongs between cruise and
+  # hover rather than at cruise. Omitting it bills the descent at hover power
+  # and raises HOVER_POWER_USED_AS_DESCENT_POWER: conservative, but a number
+  # this profile never measured. Complete evidence means declaring it.
+  descent_power_w: 900.0
 
 failsafe:
   low_battery_warn_percent: 30
@@ -58,10 +63,17 @@ sitl:
   backend: ardupilot
   frame: quadplane
 
-# Deliberately absent, so this profile raises ENERGY_MODEL_UNCALIBRATED on its
-# own. Pass examples/calibration/quadplane_v1_calibration.json with
-# --calibration and the applied profile stamps log_calibrated for you.
-# calibration_status: log_calibrated
+# calibration_status is deliberately absent, so this profile raises
+# ENERGY_MODEL_UNCALIBRATED on its own. Pass
+# examples/calibration/quadplane_v1_calibration.json with --calibration and its
+# source flight trace with --calibration-traces. The command reproduces the fit
+# before granting runtime calibration credit.
+#
+# There is no trusted line to uncomment here. Even a copied log_calibrated plus
+# energy_calibration block remains uncalibrated without the runtime refit proof,
+# which is deliberately not serialized into a vehicle file. This file used to
+# carry the status pre-written as a comment, and uncommenting it cleared the
+# warning on a cruise_power_w of 450 W where the fit says 642 W.
 
 metadata:
   source: null

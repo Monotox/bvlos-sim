@@ -1,3 +1,4 @@
+import json
 import math
 from pathlib import Path
 
@@ -5,10 +6,16 @@ import pytest
 import yaml
 from pydantic import ValidationError
 
+from bvlos_sim.adapters.assets.geofence_geojson import (
+    GeofenceLoadError,
+    load_geofences,
+)
 from bvlos_sim.adapters.assets.population_grid import (
     PopulationGridLoadError,
     load_population_grid,
 )
+from bvlos_sim.adapters.io import InputLoadError, read_and_parse_document
+from bvlos_sim.estimator.core.geofence import GeofenceZone
 from bvlos_sim.schemas.mission import MissionPlan
 from bvlos_sim.schemas.sora import GroundRiskFootprint
 from bvlos_sim.schemas.vehicle import VehicleProfile
@@ -89,3 +96,104 @@ def test_population_grid_rejects_boolean_or_nonfinite_cells(
     )
     with pytest.raises(PopulationGridLoadError, match="density_ppl_km2"):
         load_population_grid(path)
+
+
+def _geofence_feature(ceiling: object) -> dict:
+    return {
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "id": "zone",
+                "properties": {
+                    "kind": "forbidden",
+                    "floor_m": 0.0,
+                    "ceiling_m": ceiling,
+                },
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [
+                        [[4.0, 52.0], [4.01, 52.0], [4.01, 52.01], [4.0, 52.01], [4.0, 52.0]]
+                    ],
+                },
+            }
+        ],
+    }
+
+
+@pytest.mark.parametrize("bound", ["NaN", "Infinity", "-Infinity"])
+def test_geofence_rejects_nonfinite_altitude_bounds(tmp_path: Path, bound: str) -> None:
+    """A non-finite bound used to disarm the zone instead of failing.
+
+    Every altitude comparison against NaN is False, so the zone loaded, the
+    ordering validator passed it, and the activity test then read it as
+    inactive at every altitude: a forbidden zone straddling the route stopped
+    producing ROUTE_ENTERS_FORBIDDEN_ZONE and the mission went from INFEASIBLE
+    to FEASIBLE on one edited property.
+    """
+    path = tmp_path / "geofences.geojson"
+    # json.dumps emits bare NaN/Infinity, which is what a real producer writes.
+    path.write_text(
+        json.dumps(_geofence_feature(0.0)).replace("0.0}", f"{bound}}}"),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(GeofenceLoadError, match="finite"):
+        load_geofences(path)
+
+
+@pytest.mark.parametrize("bound", [math.nan, math.inf, -math.inf])
+def test_geofence_zone_model_rejects_nonfinite_bounds(bound: float) -> None:
+    """The domain model holds the invariant too, not only the GeoJSON adapter."""
+    with pytest.raises(ValidationError, match="finite"):
+        GeofenceZone.model_validate(
+            {
+                "id": "zone",
+                "kind": "forbidden",
+                "geometry": {
+                    "polygons": [
+                        {
+                            "exterior": [
+                                {"lat": 52.0, "lon": 4.0},
+                                {"lat": 52.0, "lon": 4.01},
+                                {"lat": 52.01, "lon": 4.01},
+                                {"lat": 52.0, "lon": 4.0},
+                            ]
+                        }
+                    ]
+                },
+                "ceiling_m": bound,
+            }
+        )
+
+
+@pytest.mark.parametrize("suffix", [".yaml", ".json"])
+def test_deeply_nested_documents_are_rejected_before_they_crash(
+    tmp_path: Path,
+    suffix: str,
+) -> None:
+    """libyaml's parser recurses in C: 50 000 levels took the process down.
+
+    A SIGSEGV produces no envelope, no diagnostic and an exit status outside
+    the documented contract, and one hostile asset in a batch destroys every
+    other run in the job. Assets arrive from third parties, so depth is bounded
+    before the parser sees the document.
+    """
+    path = tmp_path / f"hostile{suffix}"
+    nested = "[" * 60_000 + "]" * 60_000
+    path.write_text(
+        nested if suffix == ".json" else f"cells: {nested}", encoding="utf-8"
+    )
+
+    with pytest.raises(InputLoadError, match="deep"):
+        read_and_parse_document(path, input_name="wind_grid")
+
+
+def test_the_nesting_guard_leaves_real_assets_alone() -> None:
+    """The deepest asset this repository ships is far below the limit."""
+    repo_root = Path(__file__).resolve().parents[1]
+    grid = repo_root / "examples/wind/pipeline_wind_grid.yaml"
+
+    payload, _document = read_and_parse_document(grid, input_name="wind_grid")
+
+    assert "axes" in payload

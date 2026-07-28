@@ -101,12 +101,60 @@ def _validated_grid_values(
     return tuple(east), tuple(north)
 
 
-def _interp_index(axis: tuple[float, ...], value: float) -> tuple[int, float]:
+# Axis bounds are compared inclusively with this slack so a query landing
+# exactly on an edge — which real routes do, because a grid is usually fetched
+# for the mission's own bounding box — is inside coverage rather than outside
+# it by a floating-point ulp.
+_AXIS_BOUND_TOLERANCE = 1e-9
+
+
+class WindCoverageUnavailable(Exception):
+    """A wind query fell outside the grid's own declared extent.
+
+    Raised instead of clamping. Clamping answered every out-of-coverage query
+    with the nearest edge value, so a forecast for another continent satisfied
+    the weather gate: a grid covering Kansas returned wind for a route over the
+    Netherlands and the mission reported GO with no warnings at all. Terrain and
+    population already fail closed on the same question, and a fabricated wind
+    value is worse than a missing one because energy, transit, divert and RTH
+    all consume it before the weather check ever runs.
+    """
+
+    def __init__(
+        self, *, axis: str, value: float, lower: float, upper: float
+    ) -> None:
+        super().__init__(
+            f"Wind grid does not cover {axis}={value:g}; "
+            f"the grid spans [{lower:g}, {upper:g}]."
+        )
+        self.axis = axis
+        self.value = value
+        self.lower = lower
+        self.upper = upper
+
+
+def _interp_index(
+    axis: tuple[float, ...],
+    value: float,
+    *,
+    name: str,
+    strict_below: bool = False,
+    strict_above: bool = False,
+) -> tuple[int, float]:
     """Return (lower_index, fraction) for linear interpolation along a sorted axis.
 
-    Clamps: lower_index stays in [0, len-2] and fraction stays in [0.0, 1.0]
-    so out-of-bounds queries extrapolate from the nearest edge cell.
+    Out-of-range handling is per axis. Where the caller asks for strictness the
+    query raises :class:`WindCoverageUnavailable` rather than extrapolating from
+    the edge cell; otherwise the historical clamp applies.
     """
+    if strict_below and value < axis[0] - _AXIS_BOUND_TOLERANCE:
+        raise WindCoverageUnavailable(
+            axis=name, value=value, lower=axis[0], upper=axis[-1]
+        )
+    if strict_above and value > axis[-1] + _AXIS_BOUND_TOLERANCE:
+        raise WindCoverageUnavailable(
+            axis=name, value=value, lower=axis[0], upper=axis[-1]
+        )
     i = bisect.bisect_right(axis, value) - 1
     i0 = max(0, min(i, len(axis) - 2))
     t = (value - axis[i0]) / (axis[i0 + 1] - axis[i0])
@@ -297,8 +345,12 @@ class SpatiotemporalWindProvider:
 
     All four axes must be strictly monotonically increasing and contain at
     least two entries each. Wind vectors are quadrilinearly interpolated from
-    the 16 surrounding grid points. Queries outside any axis bound are
-    clamped to the nearest edge (no out-of-bounds error at query time).
+    the 16 surrounding grid points.
+
+    Coverage is enforced per axis. A query outside `time_s`, `lat` or `lon`, or
+    above the top of `altitude_m`, raises :class:`WindCoverageUnavailable`;
+    below the bottom of `altitude_m` it still clamps, because a forecast's
+    lowest band sits above ground level and every mission starts underneath it.
     """
 
     provider_id = "spatiotemporal_grid"
@@ -312,7 +364,16 @@ class SpatiotemporalWindProvider:
         lon: list[float],
         # values[t_idx][alt_idx][lat_idx][lon_idx] = [east_mps, north_mps]
         values: list[list[list[list[list[float]]]]],
+        spatial_model: str | None = None,
     ) -> None:
+        # A grid whose axes span an area but whose cells all hold one sampled
+        # vector is a constant field wearing a grid's shape. The coverage check
+        # cannot tell the difference — both cover the route — so the provider id
+        # has to, or widening a single-point fetch to cover a mission would read
+        # as resolved data it never contained.
+        if spatial_model is not None and spatial_model.startswith("single-point"):
+            self.provider_id = "constant_field_grid"
+        self.spatial_model = spatial_model
         self._time_s = _validated_axis(time_s, name="time_s")
         self._altitude_m = _validated_axis(altitude_m, name="altitude_m")
         self._lat = _validated_axis(
@@ -348,10 +409,27 @@ class SpatiotemporalWindProvider:
         altitude_amsl_m: float,
         elapsed_time_s: float,
     ) -> WindVector:
-        it0, tt = _interp_index(self._time_s, elapsed_time_s)
-        ia0, ta = _interp_index(self._altitude_m, altitude_amsl_m)
-        ilat0, tlat = _interp_index(self._lat, lat)
-        ilon0, tlon = _interp_index(self._lon, lon)
+        it0, tt = _interp_index(
+            self._time_s,
+            elapsed_time_s,
+            name="time_s",
+            strict_below=True,
+            strict_above=True,
+        )
+        # Clamped below, strict above. A forecast's lowest band is a height
+        # above ground, so takeoff, landing and every ground state sit at or
+        # under altitude_m[0] by construction: failing closed there would
+        # reject every mission that leaves the ground. Above the top of the
+        # grid is genuine extrapolation with nothing to justify it.
+        ia0, ta = _interp_index(
+            self._altitude_m, altitude_amsl_m, name="altitude_m", strict_above=True
+        )
+        ilat0, tlat = _interp_index(
+            self._lat, lat, name="lat", strict_below=True, strict_above=True
+        )
+        ilon0, tlon = _interp_index(
+            self._lon, lon, name="lon", strict_below=True, strict_above=True
+        )
 
         def _get(dt: int, da: int, dlat: int, dlon: int) -> tuple[float, float]:
             idx = self._idx(it0 + dt, ia0 + da, ilat0 + dlat, ilon0 + dlon)
