@@ -1,5 +1,5 @@
-from collections.abc import Callable
-from datetime import date, datetime, timedelta
+from collections.abc import Callable, Sequence
+from datetime import UTC, date, datetime, timedelta
 import json
 import math
 from pathlib import Path
@@ -11,7 +11,10 @@ from types import SimpleNamespace
 import pytest
 
 from bvlos_sim.adapters.assets.geofence_geojson import GeofenceLoadError, load_geofences
+from bvlos_sim.adapters.assets.terrain_grid import load_terrain_grid
+from bvlos_sim.adapters.assets.wind_grid import load_wind_grid
 from bvlos_sim.estimator.core.enums import GeofenceKind
+from bvlos_sim.estimator.execution.geofence import zone_active_for_interval
 from bvlos_sim.scripts import (
     _overpass,
     fetch_all,
@@ -587,16 +590,101 @@ def test_overpass_geofence_feature_loads_as_a_keep_out_zone(tmp_path: Path) -> N
     assert zones[0].id == "osm-way-12345"
 
 
-@pytest.mark.parametrize("icao_class", ["C", "D", "R", "P"])
+@pytest.mark.parametrize("icao_class", ["A", "B", "C", "D", "R", "P"])
 def test_every_queried_airspace_class_maps_to_a_loadable_kind(
     icao_class: str, tmp_path: Path
 ) -> None:
-    """The Overpass query selects C, D, R and P; all four must load."""
+    """The Overpass query selects A, B, C, D, R and P; all six must load."""
     feature = fetch_geofences._way_to_feature(_overpass_airspace_way(icao_class))
     assert feature is not None
     assert feature["properties"]["kind"] == GeofenceKind.FORBIDDEN.value
 
     assert len(_load_written_geofences([feature], tmp_path)) == 1
+
+
+def test_overpass_query_asks_for_the_classes_needing_a_clearance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A and B were absent from the query, so nothing downstream saw them.
+
+    A mapping that accepts a class is worthless if the query never asks for it:
+    `^(C|D|R|P)$` meant an Overpass fetch over the busiest airspace there is
+    returned nothing, and the file still looked complete.
+    """
+    captured: dict[str, object] = {}
+
+    class _Response:
+        @staticmethod
+        def json() -> dict[str, object]:
+            return {"elements": []}
+
+    def _post_with_retry(url: str, **kwargs: object) -> _Response:
+        data = kwargs.get("data")
+        assert isinstance(data, dict)
+        captured["query"] = data["data"]
+        return _Response()
+
+    monkeypatch.setattr(_overpass, "post_with_retry", _post_with_retry)
+
+    fetch_geofences._overpass_elements(46.9, 47.2, 8.1, 8.4)
+
+    query = captured["query"]
+    assert isinstance(query, str)
+    assert '"icao:class"~"^(A|B|C|D|R|P)$"' in query
+    # And the bbox stays Overpass's own (south,west,north,east) order.
+    assert "(46.9,8.1,47.2,8.4)" in query
+
+
+@pytest.mark.parametrize(
+    ("icao_class", "expected_label"),
+    [(0, "A"), (1, "B")],
+)
+def test_openaip_class_a_and_b_are_keep_outs(
+    icao_class: int, expected_label: str, tmp_path: Path
+) -> None:
+    """Class A and B need an ATC clearance an uncoordinated flight lacks.
+
+    Exactly the argument the keep-out list already made for C and D: Class A
+    "only under an ATC clearance received prior to entering the airspace"
+    (14 CFR 91.135(a)), Class B only after "an ATC clearance from the ATC
+    facility having jurisdiction" (14 CFR 91.131(a)(1)), and for a small UAS
+    specifically, prior ATC authorization in Class B (14 CFR 107.41). openAIP
+    codes them `icaoClass` 0 and 1
+    (https://api.core.openaip.net/api/schemas/response/airspace/airspace-schema.json).
+    Omitting them wrote no forbidden zone at all for a route through the
+    surface-to-10,000 ft Class B around a major airport.
+    """
+    feature = fetch_geofences._openaip_feature(
+        _openaip_core_item(icao_class=icao_class, name=f"Class {expected_label}")
+    )
+
+    assert feature is not None
+    assert feature["properties"]["kind"] == GeofenceKind.FORBIDDEN.value
+    assert feature["properties"]["airspace_class"] == expected_label
+    zones = _load_written_geofences([feature], tmp_path)
+    assert len(zones) == 1
+    assert zones[0].kind is GeofenceKind.FORBIDDEN
+
+
+@pytest.mark.parametrize("source", ["openaip", "overpass"])
+def test_keep_out_policy_metadata_names_every_class_written(source: str) -> None:
+    """The shipped provenance has to match what the fetch actually keeps out.
+
+    A policy block listing C and D beside a file that now also holds A and B —
+    or the reverse — is the kind of drift an auditor reads and believes.
+    """
+    args = SimpleNamespace(
+        source=source, lat_min=46.9, lat_max=47.2, lon_min=8.1, lon_max=8.4
+    )
+
+    metadata = fetch_geofences._geofence_metadata(args, endpoint="https://example.test")
+
+    policy = metadata["keep_out_policy"]
+    assert isinstance(policy, list)
+    assert {"A", "B", "C", "D"} <= set(policy)
+    assert "E" not in policy and "G" not in policy
+    # The absent class an operator would otherwise assume is covered.
+    assert "Class E" in str(metadata["coverage_caveat"])
 
 
 def test_geofence_feature_preserves_the_source_airspace_class(tmp_path: Path) -> None:
@@ -881,6 +969,78 @@ def test_openaip_core_items_envelope_yields_loadable_keep_out_zones(
     }
 
 
+def _lapsed_window_item() -> dict[str, object]:
+    """A restricted area whose openAIP activation window closed months ago."""
+    item = _openaip_core_item(icao_class=8, airspace_type=1, name="LS-R Restricted")
+    item["activeFrom"] = "2026-01-01T00:00:00Z"
+    item["activeUntil"] = "2026-01-02T00:00:00Z"
+    return item
+
+
+def test_openaip_time_window_never_disarms_a_keep_out(tmp_path: Path) -> None:
+    """A lapsed source window must not delete the zone from conflict checks.
+
+    `active_from`/`active_until` are binding: `zone_active_for_interval` drops
+    a zone whose window misses the flight, so copying openAIP's `activeFrom`/
+    `activeUntil` into them let a restricted area silently stop blocking the
+    route — while the very same feature recorded `time_scope_resolved: false`
+    and the SORA layer, reading one file, kept treating the scope as
+    unresolved. Two subsystems, one file, opposite conclusions, and the
+    disagreement failed open. It fails closed now.
+    """
+    feature = fetch_geofences._openaip_feature(_lapsed_window_item())
+    assert feature is not None
+
+    zones = _load_written_geofences([feature], tmp_path)
+
+    assert len(zones) == 1
+    zone = zones[0]
+    assert zone.active_from is None
+    assert zone.active_until is None
+    assert zone.recurrence is None
+    # Seven months after the window closed, the keep-out still keeps out.
+    assert (
+        zone_active_for_interval(
+            zone,
+            departure_time=datetime(2026, 7, 28, 10, 0, tzinfo=UTC),
+            elapsed_start_s=0.0,
+            elapsed_end_s=600.0,
+        )
+        is True
+    )
+    # And the window is not lost: it is recorded where nothing binds it.
+    scope = zone.metadata["airspace_class_source_scope"]
+    assert isinstance(scope, dict)
+    assert scope["time_scope_resolved"] is False
+    assert scope["source_time_window"] == {
+        "active_from": "2026-01-01T00:00:00Z",
+        "active_until": "2026-01-02T00:00:00Z",
+    }
+
+
+def test_overpass_time_window_never_disarms_a_keep_out(tmp_path: Path) -> None:
+    """The OSM path carried the same binding fields and the same failure."""
+    element = _overpass_airspace_way("R")
+    tags = element["tags"]
+    assert isinstance(tags, dict)
+    tags["active_from"] = "2026-01-01T00:00:00Z"
+    tags["active_until"] = "2026-01-02T00:00:00Z"
+    tags["recurrence"] = "daily"
+
+    feature = fetch_geofences._way_to_feature(element)
+    assert feature is not None
+    zones = _load_written_geofences([feature], tmp_path)
+
+    zone = zones[0]
+    assert zone.active_from is None
+    assert zone.active_until is None
+    assert zone.recurrence is None
+    scope = zone.metadata["airspace_class_source_scope"]
+    assert isinstance(scope, dict)
+    assert scope["time_scope_resolved"] is False
+    assert scope["source_time_window"]["recurrence"] == "daily"
+
+
 @pytest.mark.parametrize(
     ("icao_class", "airspace_type", "expected_label"),
     [
@@ -966,6 +1126,29 @@ def test_openaip_pagination_walks_every_page(
     headers = captured["headers"]
     assert isinstance(headers, dict)
     assert headers["x-openaip-api-key"] == "key"
+
+
+def test_openaip_bbox_is_sent_as_minx_miny_maxx_maxy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Nothing asserted the query's bbox, so a lat/lon swap stayed green.
+
+    The Core API documents the parameter as "a comma separated list of lat/lon
+    values … defined as 'minx,miny,maxx,maxy'", with the example
+    `7.803258324701744,48.94584024337291,10.583009555132634,49.77589256829904`
+    — longitude first (https://api.core.openaip.net/api/system/specs/v1/schema.json,
+    components.parameters.bbox). Swapping the pair fetches airspace for a
+    different place on earth and still writes a plausible-looking file.
+    """
+    captured: dict[str, object] = {}
+    page = {"page": 1, "totalPages": 1, "items": []}
+    monkeypatch.setattr(fetch_geofences, "requests", _openaip_requests([page], captured))
+
+    fetch_geofences._openaip_features(46.9, 47.2, 8.1, 8.4, "key")
+
+    params = captured["params"]
+    assert isinstance(params, list)
+    assert params[0]["bbox"] == "8.1,46.9,8.4,47.2"
 
 
 def test_openaip_full_page_without_pagination_fields_is_refused(
@@ -1735,6 +1918,81 @@ def test_wind_grid_rejects_relief_with_no_common_amsl_interval() -> None:
     assert "will not vertically extrapolate" in str(exc_info.value)
 
 
+def test_wind_grid_rejects_a_common_amsl_band_too_thin_to_use() -> None:
+    """A non-empty interval is not automatically a usable one.
+
+    Rejecting only `upper - lower <= 1e-6` let 169.999 m of relief write a
+    1 mm-tall altitude axis: `[179.999, 180.0]`. That grid loads, reports
+    success and gets listed in the `assets:` block, but its ceiling is
+    min(elevation)+180 by construction, so over the 169.999 m corner of its own
+    box a query at 30, 60 or 120 m AGL raises WindCoverageUnavailable. Both
+    ends of the band also interpolate the same pair of source levels, so it is
+    a constant field wearing a profile's label.
+    """
+    payloads = [
+        _wind_payload(lat=52.0, lon=4.0, elevation=0.0),
+        _wind_payload(lat=52.0, lon=4.1, elevation=56.0),
+        _wind_payload(lat=52.1, lon=4.0, elevation=113.0),
+        _wind_payload(lat=52.1, lon=4.1, elevation=169.999),
+    ]
+
+    with pytest.raises(ValueError, match="0.001 m of common AMSL interval"):
+        _build_box(payloads, 0, 4)
+
+
+def test_wind_grid_accepts_a_band_at_the_floor() -> None:
+    """The floor is a floor, not a ban on modest relief.
+
+    160 m of relief leaves exactly `_MIN_COMMON_ALTITUDE_BAND_M`, which is the
+    lowest level Open-Meteo publishes (10 m AGL) and so the finest vertical
+    granularity the source has.
+    """
+    spread = 180.0 - fetch_wind._ALTITUDES_M[0] - fetch_wind._MIN_COMMON_ALTITUDE_BAND_M
+    payloads = [
+        _wind_payload(lat=52.0, lon=4.0, elevation=0.0),
+        _wind_payload(lat=52.0, lon=4.1, elevation=spread / 3.0),
+        _wind_payload(lat=52.1, lon=4.0, elevation=2.0 * spread / 3.0),
+        _wind_payload(lat=52.1, lon=4.1, elevation=spread),
+    ]
+
+    grid = _build_box(payloads, 0, 4)
+
+    axes = grid["axes"]
+    assert isinstance(axes, dict)
+    altitudes = axes["altitude_m"]
+    assert isinstance(altitudes, list)
+    assert altitudes[-1] - altitudes[0] == pytest.approx(
+        fetch_wind._MIN_COMMON_ALTITUDE_BAND_M
+    )
+
+
+@pytest.mark.parametrize(
+    ("flag", "kwargs"),
+    [("--single-point", {}), ("--wind-single-point", {"single_point_flag": "--wind-single-point"})],
+)
+def test_relief_refusal_names_the_flag_of_the_calling_command(
+    flag: str, kwargs: dict[str, object]
+) -> None:
+    """`fetch_all` has no `--single-point`; it has `--wind-single-point`.
+
+    The refusal names a remedy, so it has to name a flag the operator's own
+    command accepts. `fetch_all` printing "use --single-point" handed them an
+    argparse error.
+    """
+    payloads = [
+        _wind_payload(lat=52.0, lon=4.0, elevation=0.0),
+        _wind_payload(lat=52.0, lon=4.1, elevation=200.0),
+        _wind_payload(lat=52.1, lon=4.0, elevation=400.0),
+        _wind_payload(lat=52.1, lon=4.1, elevation=600.0),
+    ]
+
+    with pytest.raises(ValueError) as exc_info:
+        _build_box(payloads, 0, 4, **kwargs)
+
+    message = str(exc_info.value)
+    assert f"use {flag} only as an explicit" in message
+
+
 def test_wind_grid_regrids_agl_profiles_to_a_common_amsl_axis() -> None:
     """Every cell on one altitude plane must describe the same AMSL height."""
     payloads = [
@@ -2263,18 +2521,43 @@ def test_stamped_obstacles_still_load_through_the_real_adapter(
     assert provider is not None
 
 
-def _stub_fetch_all(monkeypatch: pytest.MonkeyPatch, *, terrain_fails: bool) -> None:
+def _stub_fetch_all(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    terrain_fails: bool,
+    terrain_error: Exception | None = None,
+    elevations: Sequence[float] | None = None,
+) -> None:
+    """Cut the network out of `fetch_all`, and nothing else.
+
+    `_build_wind_grid` used to be replaced with the constant
+    `{"axes": {"time_s": [0, 3600]}, "values": []}`, which is not a loadable
+    wind grid: the tests could then assert `wind_grid_file:` was advertised
+    without anything ever checking the advertised file was valid — the exact
+    class of bug the FAILED summary exists to prevent. Only `_fetch_wind` is
+    stubbed now, with real Open-Meteo response shapes, so the genuine builder,
+    the genuine YAML and the estimator's own loader all run.
+    """
     monkeypatch.setattr(fetch_all, "_requests", object())
     monkeypatch.setattr(fetch_all, "_srtm", object())
     monkeypatch.setattr(fetch_all, "_query_lz", lambda *args, **kwargs: [])
-    monkeypatch.setattr(fetch_all, "_fetch_wind", lambda *args, **kwargs: {})
-    monkeypatch.setattr(
-        fetch_all,
-        "_build_wind_grid",
-        lambda *args, **kwargs: {"axes": {"time_s": [0, 3600]}, "values": []},
-    )
+
+    def _fetch_wind(
+        points: Sequence[tuple[float, float]], *args: object, **kwargs: object
+    ) -> list[dict[str, object]]:
+        heights = list(elevations) if elevations else [100.0]
+        return [
+            _wind_payload(
+                hours=48, lat=lat, lon=lon, elevation=heights[index % len(heights)]
+            )
+            for index, (lat, lon) in enumerate(points)
+        ]
+
+    monkeypatch.setattr(fetch_all, "_fetch_wind", _fetch_wind)
 
     def _sample_grid(*args: object, **kwargs: object):
+        if terrain_error is not None:
+            raise terrain_error
         if terrain_fails:
             raise ValueError(
                 "SRTM has no coverage north of 60.0 degrees latitude; "
@@ -2324,6 +2607,12 @@ def test_fetch_all_lists_terrain_when_it_was_actually_written(
     capsys: pytest.CaptureFixture[str],
     tmp_path: Path,
 ) -> None:
+    """Every path in the `assets:` block must load in the estimator.
+
+    Asserting only that a key was printed is what let a stub that produced an
+    unloadable wind grid keep this test green: `assets:` is a paste-ready
+    instruction, so "advertised" has to mean "loads".
+    """
     _stub_fetch_all(monkeypatch, terrain_fails=False)
     monkeypatch.setattr(
         sys,
@@ -2335,10 +2624,160 @@ def test_fetch_all_lists_terrain_when_it_was_actually_written(
 
     stdout = capsys.readouterr().out
     assert "terrain_file:" in stdout
+    assert "wind_grid_file:" in stdout
     assert "FAILED" not in stdout
     written = (tmp_path / "terrain.yaml").read_text(encoding="utf-8")
     assert "fetched_at" in written
+    terrain_provider, _terrain_doc = load_terrain_grid(tmp_path / "terrain.yaml")
+    assert terrain_provider is not None
+    wind_provider, _wind_doc = load_wind_grid(tmp_path / "wind_grid.yaml")
+    # Not just loadable: it answers inside the box it was fetched for.
+    assert wind_provider.wind_at(47.05, 8.30, 150.0, 0.0) is not None
     landing_zones = json.loads(
         (tmp_path / "landing_zones.geojson").read_text(encoding="utf-8")
     )
     assert landing_zones["metadata"]["source"] == "OpenStreetMap via Overpass"
+
+
+def test_fetch_all_summarises_the_exception_srtm_actually_raises(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    """srtm.py signals a failed tile download with a bare `Exception`.
+
+    `raise Exception('Cannot retrieve %s' % url)` and `raise Exception(
+    'Connection to %s failed (timeout)' % url)` — srtm/data.py. Catching only
+    (RuntimeError, ValueError) meant a flaky mirror, the single most likely
+    terrain failure there is, aborted the whole run with a traceback: no
+    `assets:` block, no FAILED list, and wind and landing zones never
+    attempted. The tests stubbed a ValueError, so they never saw the real type.
+    """
+    _stub_fetch_all(
+        monkeypatch,
+        terrain_fails=True,
+        terrain_error=Exception(
+            "Cannot retrieve https://example.invalid/N47E008.hgt.zip"
+        ),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["fetch-all", "47.05", "8.30", "--output-dir", str(tmp_path)],
+    )
+
+    fetch_all.main()
+
+    stdout = capsys.readouterr().out
+    assert "terrain_file:" not in stdout
+    assert "FAILED (1 of 3 assets" in stdout
+    assert "Cannot retrieve" in stdout
+    # The point of the summary: the other two assets still got fetched.
+    assert "wind_grid_file:" in stdout
+    assert "landing_zones_file:" in stdout
+    assert (tmp_path / "wind_grid.yaml").exists()
+
+
+@pytest.mark.parametrize("departure_time", ["14:30", "14", "25:00", "", "noon"])
+def test_fetch_all_rejects_a_departure_time_it_cannot_honour(
+    departure_time: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """`14:30` was accepted and used as 14:00, and the provenance said so.
+
+    The written grid stamps `valid_from: ...T14:00:00Z` and `time_s = 0` means
+    that instant, while the operator's mission says `departure_time: 14:30`:
+    every sample up to 59 minutes stale, and the asset contradicting the
+    mission it was fetched for. `fetch_wind.py` rejected the same value.
+    """
+    _stub_fetch_all(monkeypatch, terrain_fails=False)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "fetch-all",
+            "47.05",
+            "8.30",
+            "--departure-time",
+            departure_time,
+            "--output-dir",
+            str(tmp_path),
+        ],
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        fetch_all.main()
+
+    assert "expected an exact UTC hour as HH:00" in str(exc_info.value.code)
+    assert not (tmp_path / "wind_grid.yaml").exists()
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [("00:00", 0), ("14:00", 14), ("23:00", 23), ("14:30", None), ("24:00", None)],
+)
+def test_both_wind_entrypoints_agree_on_what_a_departure_time_is(
+    value: str, expected: int | None
+) -> None:
+    """Two parsers is how they drifted; they must answer identically.
+
+    `fetch_all.py` cannot be compared by identity — it imports its siblings as
+    top-level modules off `sys.path`, so `fetch_all._departure_hour` and
+    `fetch_wind.departure_hour` are different objects for the same source.
+    Behaviour is what has to match, on the accepted values and the rejected
+    ones.
+    """
+    parsers = (fetch_all._departure_hour, fetch_wind.departure_hour)
+    if expected is None:
+        for parse in parsers:
+            with pytest.raises(ValueError, match="exact UTC hour as HH:00"):
+                parse(value)
+        return
+    assert [parse(value) for parse in parsers] == [expected, expected]
+
+
+def test_fetch_all_relief_failure_names_a_flag_fetch_all_accepts(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    """The remedy has to be a flag of the command that printed it.
+
+    `fetch_all.py 47.05 8.30` at the default radius fails the wind fetch over
+    that terrain (central Switzerland, ~1,560 m of relief), and the message
+    told the operator to "use --single-point" — which only `fetch_wind.py` has,
+    so `fetch_all --single-point` is an argparse error.
+    """
+    _stub_fetch_all(
+        monkeypatch,
+        terrain_fails=False,
+        elevations=[400.0 + 50.0 * index for index in range(16)],
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["fetch-all", "47.05", "8.30", "--output-dir", str(tmp_path)],
+    )
+
+    fetch_all.main()
+
+    stdout = capsys.readouterr().out
+    assert "FAILED (1 of 3 assets" in stdout
+    assert "--wind-single-point" in stdout
+    assert "use --single-point" not in stdout
+    # And the flag it names is really this command's.
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "fetch-all",
+            "47.05",
+            "8.30",
+            fetch_all._WIND_SINGLE_POINT_FLAG,
+            "--output-dir",
+            str(tmp_path),
+        ],
+    )
+    fetch_all.main()
+    assert (tmp_path / "wind_grid.yaml").exists()

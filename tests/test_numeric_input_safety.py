@@ -10,6 +10,14 @@ from bvlos_sim.adapters.assets.geofence_geojson import (
     GeofenceLoadError,
     load_geofences,
 )
+from bvlos_sim.adapters.assets.landing_zone_geojson import (
+    LandingZoneLoadError,
+    load_landing_zones,
+)
+from bvlos_sim.adapters.assets.obstacle_geojson import (
+    ObstacleLoadError,
+    load_obstacles,
+)
 from bvlos_sim.adapters.assets.population_grid import (
     PopulationGridLoadError,
     load_population_grid,
@@ -270,3 +278,63 @@ def test_the_nesting_guard_leaves_real_assets_alone() -> None:
     payload, _document = read_and_parse_document(grid, input_name="wind_grid")
 
     assert "axes" in payload
+
+
+@pytest.mark.parametrize(
+    ("loader", "error_type", "asset"),
+    [
+        (load_geofences, GeofenceLoadError, "geofence"),
+        (load_obstacles, ObstacleLoadError, "obstacle"),
+        (load_landing_zones, LandingZoneLoadError, "landing-zone"),
+    ],
+)
+def test_deeply_nested_geojson_assets_are_input_errors_not_crashes(
+    tmp_path: Path,
+    loader,
+    error_type: type[Exception],
+    asset: str,
+) -> None:
+    """The GeoJSON loaders called json.loads bare and skipped the depth guard.
+
+    adapters/io.py bounds nesting before parsing and names "fetched GeoJSON" as
+    the motivation, yet the three gated-evidence GeoJSON assets went straight to
+    json.loads. json's scanner raises RecursionError rather than crashing, so
+    the failure escaped as an unhandled internal error: the CLI exited 13
+    INTERNAL_ERROR with code INTERNAL_ERROR instead of the 11 INVALID_INPUT the
+    guarded path produces for the identical document.
+    """
+
+    path = tmp_path / f"hostile_{asset}.geojson"
+    path.write_text("[" * 60_000 + "]" * 60_000, encoding="utf-8")
+
+    with pytest.raises(error_type, match="deep"):
+        loader(path)
+
+
+def test_the_geojson_and_document_guards_agree_on_the_same_bytes(
+    tmp_path: Path,
+) -> None:
+    """One hostile document, one classification: a bad input, never a crash."""
+
+    nested = "[" * 60_000 + "]" * 60_000
+    document_path = tmp_path / "hostile.json"
+    document_path.write_text(nested, encoding="utf-8")
+    geojson_path = tmp_path / "hostile.geojson"
+    geojson_path.write_text(nested, encoding="utf-8")
+
+    with pytest.raises(InputLoadError, match="deep"):
+        read_and_parse_document(document_path, input_name="wind_grid")
+    with pytest.raises(GeofenceLoadError, match="deep"):
+        load_geofences(geojson_path)
+
+
+def test_the_geojson_nesting_guard_leaves_real_assets_alone() -> None:
+    """The shipped GeoJSON asset is nowhere near the depth that trips it."""
+
+    repo_root = Path(__file__).resolve().parents[1]
+    zones, document = load_landing_zones(
+        repo_root / "examples/real_world/assets/landing_zones.geojson"
+    )
+
+    assert zones
+    assert document.format == "geojson"

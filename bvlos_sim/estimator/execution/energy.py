@@ -56,6 +56,21 @@ _INDUCED_POWER_SOURCES = frozenset(
 # way; a hover-capable dwell is billed at hover power and never reaches here).
 _SUSTAINED_BANK_PHASES = frozenset({LegPhase.TURN_ARC, LegPhase.LOITER_DWELL})
 _STANDARD_GRAVITY_MPS2 = 9.80665
+# Steepest bank the load-factor surcharge is evaluated at. The surcharge is
+# sec(phi)**2, which diverges as phi approaches 90 deg: turn_radius_m is bounded
+# only by gt=0, so 18 m/s around a 5 m radius asks for an 81.4 deg bank and
+# bills x44.7, and a 1 m radius bills x1092 -- 81.9 kWh for a ten-minute orbit
+# from a 900 Wh pack. Those are not conservative estimates of a flyable turn;
+# they are the formula being read outside the flight regime it describes.
+# 60 deg is the physical end of that regime for a sustained coordinated level
+# turn: load factor 2.0, stall speed up by 41 %, and the steepest bank
+# conventionally certified and flown as a sustained manoeuvre. A turn tighter
+# than that is not flown at cruise TAS at all, so the surcharge is held at its
+# 60 deg value (1 + tan(60 deg)**2 = 4.0) rather than extrapolated past it.
+_MAX_SUSTAINED_BANK_ANGLE_DEG = 60.0
+_MAX_LOAD_FACTOR_POWER_MULTIPLIER = 1.0 + math.tan(
+    math.radians(_MAX_SUSTAINED_BANK_ANGLE_DEG)
+) ** 2
 # Upper bound on emergency/RTH path sample spacing, independent of the transit
 # sampling option so a coarse transit setting cannot coarsen contingency energy.
 _EMERGENCY_SAMPLE_LENGTH_M = 100.0
@@ -387,14 +402,28 @@ def descent_power_fallback_w(
     shipped vehicle declares ``descent_power_w`` and the reference calibration
     reports it as unfittable, so the fallback is the path that runs in practice.
 
-    ``hover_power_w`` is mandatory for hover-capable vehicles and bounds powered
-    descent from above, which makes it the conservative substitute. A fixed wing
-    genuinely descends at or below cruise power, so cruise stays correct there.
+    ``hover_power_w`` is mandatory for hover-capable vehicles and is normally
+    the bound: a powered descent on lift rotors cannot draw more than holding
+    the aircraft up. Nothing in the schema requires it to exceed
+    ``cruise_power_w`` though, and nothing should: a rotorcraft power curve is
+    bucket-shaped, so a cruise number calibrated near Vne legitimately sits
+    above hover. Returning hover alone there billed descent at 300 W where the
+    old cruise-based fallback billed 450 W -- *less* conservative -- while
+    HOVER_POWER_USED_AS_DESCENT_POWER told the operator the substitution was
+    conservative. Taking the larger of the two makes the claim true by
+    construction and can never bill below what the previous fallback billed.
+
+    A fixed wing genuinely descends at or below cruise power, so cruise stays
+    correct there.
     """
     if energy_model.descent_power_w is not None:
         return energy_model.descent_power_w
     if hover_capable:
-        return energy_model.hover_power_w
+        if energy_model.hover_power_w is None:
+            # Unchanged: a hover-capable profile without hover_power_w has no
+            # descent power to substitute, and the caller fails closed on None.
+            return None
+        return max(energy_model.hover_power_w, energy_model.cruise_power_w)
     return energy_model.cruise_power_w
 
 
@@ -408,9 +437,16 @@ def _resolve_descent_power(
     if power_w is not None:
         return _validate_leg_power(power_w, EnergyPowerSource.DESCENT_POWER, leg)
     if hover_capable:
-        return _require_leg_power(
-            energy_model.hover_power_w, EnergyPowerSource.HOVER_POWER, leg
-        )
+        hover_power_w = energy_model.hover_power_w
+        if hover_power_w is None:
+            return _require_leg_power(None, EnergyPowerSource.HOVER_POWER, leg)
+        # descent_power_fallback_w's bound, applied per leg. Whichever number is
+        # actually billed names itself, so the reported power_source and the
+        # reference-condition scaling that keys off it both stay honest.
+        if hover_power_w >= energy_model.cruise_power_w:
+            return _validate_leg_power(
+                hover_power_w, EnergyPowerSource.HOVER_POWER, leg
+            )
     return _resolve_cruise_power(energy_model, leg)
 
 
@@ -615,6 +651,35 @@ def _apply_energy_fidelity(
     return replace(adjusted, power_w=adjusted.power_w * load_factor_multiplier)
 
 
+def sustained_bank_power_multiplier(
+    *,
+    tas_mps: float | None,
+    turn_radius_m: float | None,
+) -> float | None:
+    """Factor a constant-radius turn multiplies cruise power by.
+
+    Split out of :func:`_load_factor_power_multiplier` because the mission's
+    ``TURN_ARC`` legs are not the only constant-radius turns the estimator
+    charges for: every RTH and landing-zone divert flies a Dubins entry arc at
+    exactly this ``turn_radius_m``, and the emergency path bills it. Those are
+    the *contingency* budgets, so having them read the optimistic number while
+    the mission read the conservative one had the sign backwards.
+
+    See :func:`_load_factor_power_multiplier` for the derivation and for why
+    the induced fraction is taken as 1. Returns ``None`` when the geometry is
+    unavailable, leaving the power exactly as calibrated.
+    """
+
+    if turn_radius_m is None or tas_mps is None:
+        return None
+    if not (math.isfinite(turn_radius_m) and math.isfinite(tas_mps)):
+        return None
+    if turn_radius_m <= 0.0 or tas_mps <= 0.0:
+        return None
+    tan_bank = tas_mps**2 / (_STANDARD_GRAVITY_MPS2 * turn_radius_m)
+    return min(1.0 + tan_bank**2, _MAX_LOAD_FACTOR_POWER_MULTIPLIER)
+
+
 def _load_factor_power_multiplier(
     vehicle: VehicleProfile,
     leg: LegEstimate,
@@ -650,6 +715,12 @@ def _load_factor_power_multiplier(
     about 5 %, against the 17 % billed here: the bound overstates, which is the
     direction a preflight reserve gate has to err in.
 
+    The surcharge is capped at the _MAX_SUSTAINED_BANK_ANGLE_DEG value, for the
+    reason recorded on that constant: past it the formula is being evaluated
+    outside the flight regime it describes, and an unbounded sec(phi)**2 turns
+    a too-tight turn_radius_m into a four-figure multiplier with nothing in the
+    result to attribute it to.
+
     Returns None whenever the leg is not flown at a sustained bank or the
     geometry is unavailable, leaving the power exactly as calibrated.
     """
@@ -658,16 +729,10 @@ def _load_factor_power_multiplier(
         return None
     if leg.phase not in _SUSTAINED_BANK_PHASES:
         return None
-    turn_radius_m = vehicle.performance.turn_radius_m
-    tas_mps = leg.tas_mps
-    if turn_radius_m is None or tas_mps is None:
-        return None
-    if not (math.isfinite(turn_radius_m) and math.isfinite(tas_mps)):
-        return None
-    if turn_radius_m <= 0.0 or tas_mps <= 0.0:
-        return None
-    tan_bank = tas_mps**2 / (_STANDARD_GRAVITY_MPS2 * turn_radius_m)
-    return 1.0 + tan_bank**2
+    return sustained_bank_power_multiplier(
+        tas_mps=leg.tas_mps,
+        turn_radius_m=vehicle.performance.turn_radius_m,
+    )
 
 
 def adjusted_cruise_power_w(
@@ -896,12 +961,19 @@ def reserve_percent_of_deliverable(
 ) -> float:
     """Express a reserve figure as a percentage of the capacity that delivers it.
 
-    Every reserve percentage this estimator reports goes through here, so the
-    figures an operator compares side by side share one denominator. The
-    denominator is the deliverable capacity because ``reserve_at_landing_wh``,
+    The denominator is the deliverable capacity because ``reserve_at_landing_wh``,
     the RTH timeline, the divert legs and the landing-zone states all measure
     their *numerators* against the derated pack; dividing one of those by the
     nameplate produced a percentage of nothing in particular.
+
+    One percentage in the result is deliberately *not* of the deliverable
+    capacity: ``EnergyEstimate.reserve_threshold_percent`` is the operator's
+    declared threshold, a percentage of the nameplate, kept that way so derating
+    a pack cannot shrink the bar it has to clear. Anywhere that figure is
+    printed beside a percentage produced here it is converted through here
+    first, so no two percentages an operator reads side by side carry different
+    denominators. ``LandingZoneEstimate.reserve_threshold_percent`` is one such
+    conversion; renderers of ``EnergyEstimate`` are the others.
 
     Only the percentages move. Every Wh gate keeps the basis it already had —
     in particular ``reserve_threshold_wh`` stays a percentage of the nameplate
@@ -1351,6 +1423,34 @@ def _emergency_vertical_energy(
     )
 
 
+def _bank_weighted_time_s(
+    context: EstimationContext,
+    *,
+    horizontal_time_s: float,
+    arc_time_s: float,
+    tas_mps: float,
+) -> float:
+    """Time to charge at cruise power once the entry arc pays its bank penalty.
+
+    A contingency path is a Dubins path: an entry arc at
+    ``performance.turn_radius_m`` followed by a straight run. Only the arc is
+    flown at a sustained bank, so only the arc's share of the elapsed time is
+    scaled; the straight run keeps flat cruise power exactly. Returning an
+    effective *time* rather than a blended power leaves the caller's single
+    ``adjusted_cruise_power_w`` lookup, and therefore the reference-condition
+    correction, untouched.
+    """
+
+    multiplier = sustained_bank_power_multiplier(
+        tas_mps=tas_mps,
+        turn_radius_m=context.vehicle.performance.turn_radius_m,
+    )
+    if multiplier is None or arc_time_s <= 0.0:
+        return horizontal_time_s
+    arc_time_s = min(arc_time_s, horizontal_time_s)
+    return horizontal_time_s - arc_time_s + arc_time_s * multiplier
+
+
 def estimate_emergency_path(
     context: EstimationContext,
     leg: LegEstimate,
@@ -1382,6 +1482,7 @@ def estimate_emergency_path(
     assert segments is not None
 
     horizontal_time_s = 0.0
+    arc_time_s = 0.0
     for segment_index, segment in enumerate(segments):
         midpoint_distance_m = math.hypot(segment.midpoint_x, segment.midpoint_y)
         midpoint_bearing_deg = math.degrees(
@@ -1411,6 +1512,8 @@ def estimate_emergency_path(
             return None, failure
         assert segment_time_s is not None
         horizontal_time_s += segment_time_s
+        if segment.is_arc:
+            arc_time_s += segment_time_s
 
     vertical_time_s, vertical_energy_wh, failure = _emergency_vertical_energy(
         context,
@@ -1425,7 +1528,12 @@ def estimate_emergency_path(
             context,
             altitude_amsl_m=start_altitude_amsl_m,
         )
-        * horizontal_time_s
+        * _bank_weighted_time_s(
+            context,
+            horizontal_time_s=horizontal_time_s,
+            arc_time_s=arc_time_s,
+            tas_mps=tas_mps,
+        )
         / SECONDS_PER_HOUR
     )
     return (

@@ -10,6 +10,7 @@ from bvlos_sim.adapters.io import InputDocument
 from bvlos_sim.adapters.markdown import render_envelope_markdown
 from bvlos_sim.estimator import (
     ConstantWindProvider,
+    EstimationOptions,
     EnergyPowerSource,
     EstimateStatus,
     FailureCode,
@@ -23,12 +24,17 @@ from bvlos_sim.estimator import (
 )
 from bvlos_sim.estimator.execution.context_builder import build_estimation_context
 from bvlos_sim.estimator.execution.energy import (
+    _MAX_LOAD_FACTOR_POWER_MULTIPLIER,
     descent_power_fallback_w,
     evaluate_energy_feasibility,
+    sustained_bank_power_multiplier,
 )
 from bvlos_sim.estimator.execution.executors import execute_route_item
 from bvlos_sim.estimator.math.atmosphere import isa_air_density_kgm3
-from bvlos_sim.estimator.math.dubins import geodesic_dubins_path_to_point_m
+from bvlos_sim.estimator.math.dubins import (
+    geodesic_dubins_path_lengths,
+    geodesic_dubins_path_to_point_m,
+)
 from bvlos_sim.estimator.environment.wind import TimedWindChange, TimeVaryingWindProvider
 from pyproj import Geod
 from bvlos_sim.schemas import MissionAction, RouteItem, VehicleProfile
@@ -334,9 +340,29 @@ def test_rth_energy_includes_cruise_and_terminal_descent() -> None:
     assert result.energy is not None
     assert result.energy.rth_reserve_timeline is not None
     point = result.energy.rth_reserve_timeline[0]
+    lengths = geodesic_dubins_path_lengths(
+        Geod(ellps="WGS84"),
+        start_lat=result.legs[0].end_lat,
+        start_lon=result.legs[0].end_lon,
+        heading_deg=result.legs[0].ground_track_deg,
+        target_lat=mission.planned_home.lat,
+        target_lon=mission.planned_home.lon,
+        turn_radius_m=vehicle.performance.turn_radius_m,
+    )
+    assert lengths.total_length_m == pytest.approx(point.rth_distance_m)
+    # The entry arc is flown at a sustained bank at turn_radius_m, so it pays
+    # the same load factor a mission TURN_ARC leg pays; the straight run does
+    # not. Charging the whole path flat is what this test used to assert.
+    tan_bank = mission.defaults.cruise_speed_mps**2 / (
+        9.80665 * vehicle.performance.turn_radius_m
+    )
     horizontal_energy_wh = (
         vehicle.energy.cruise_power_w
-        * (point.rth_distance_m / mission.defaults.cruise_speed_mps)
+        * (
+            lengths.straight_length_m
+            + lengths.arc_length_m * (1.0 + tan_bank**2)
+        )
+        / mission.defaults.cruise_speed_mps
         / 3600.0
     )
     descent_distance_m = result.legs[0].end_alt_amsl_m - (
@@ -1714,3 +1740,263 @@ def test_straight_transit_legs_carry_no_bank_penalty() -> None:
     assert transits
     for leg in transits:
         assert leg.power_w == pytest.approx(vehicle.energy.cruise_power_w)
+
+
+# ---------------------------------------------------------------------------
+# Sustained-bank load factor: contingency paths and the bound on the surcharge
+# ---------------------------------------------------------------------------
+
+
+def _high_arc_rth_mission():
+    """A route whose last leg ends near home pointing away from it.
+
+    The shortest Dubins return is then dominated by the entry arc -- 86 % of
+    the flown path -- which is the case that makes flat-cruise billing of the
+    contingency budget visible.
+    """
+
+    mission = make_mission()
+    mission.constraints.require_rth_reserve = False
+    mission.constraints.min_landing_reserve_percent = 0.0
+    mission.route = [
+        RouteItem(
+            id="out",
+            action=MissionAction.WAYPOINT,
+            lat=52.0,
+            lon=4.03,
+            altitude_m=120.0,
+        ),
+        RouteItem(
+            id="back",
+            action=MissionAction.WAYPOINT,
+            lat=52.0015,
+            lon=4.0002,
+            altitude_m=120.0,
+        ),
+    ]
+    return mission
+
+
+def test_rth_arc_is_billed_at_the_same_load_factor_as_a_mission_turn() -> None:
+    """RTH flies arcs at turn_radius_m; it must not fly them at flat cruise power.
+
+    ``_load_factor_power_multiplier`` gates on ``leg.phase``, and RTH segments
+    are never ``LegEstimate``s, so the mission's own TURN_ARC legs paid n**2
+    while the contingency budget -- the safety-critical one -- did not. On the
+    worst point of this route the flown path is 86 % arc.
+    """
+
+    mission = _high_arc_rth_mission()
+    vehicle = make_vehicle()
+    result = estimate_mission_distance_time(
+        mission, vehicle, options=EstimationOptions(fidelity="v2")
+    )
+
+    assert result.energy is not None
+    assert result.energy.rth_reserve_timeline is not None
+    geod = Geod(ellps="WGS84")
+    legs_by_index = {leg.leg_index: leg for leg in result.legs}
+    tan_bank = vehicle.performance.cruise_speed_mps**2 / (
+        9.80665 * vehicle.performance.turn_radius_m
+    )
+    multiplier = 1.0 + tan_bank**2
+    checked_arc_fractions = []
+    for point in result.energy.rth_reserve_timeline:
+        leg = legs_by_index[point.leg_index]
+        if leg.ground_track_deg is None:
+            continue
+        lengths = geodesic_dubins_path_lengths(
+            geod,
+            start_lat=leg.end_lat,
+            start_lon=leg.end_lon,
+            heading_deg=leg.ground_track_deg,
+            target_lat=mission.planned_home.lat,
+            target_lon=mission.planned_home.lon,
+            turn_radius_m=vehicle.performance.turn_radius_m,
+        )
+        if lengths.arc_length_m <= 0.0:
+            continue
+        checked_arc_fractions.append(lengths.arc_length_m / lengths.total_length_m)
+        flat_wh = (
+            vehicle.energy.cruise_power_w
+            * (lengths.total_length_m / vehicle.performance.cruise_speed_mps)
+            / 3600.0
+        )
+        billed_wh = (
+            vehicle.energy.cruise_power_w
+            * (
+                lengths.straight_length_m + lengths.arc_length_m * multiplier
+            )
+            / vehicle.performance.cruise_speed_mps
+            / 3600.0
+        )
+        # The terminal descent rides on top of both figures identically.
+        descent_wh = point.rth_energy_wh - billed_wh
+        assert point.rth_energy_wh == pytest.approx(billed_wh + descent_wh)
+        assert point.rth_energy_wh > flat_wh + descent_wh
+
+    assert max(checked_arc_fractions) > 0.8
+
+
+def test_rth_straight_run_is_not_over_charged_for_the_bank() -> None:
+    """Only the arc pays. A path with no arc must cost exactly flat cruise."""
+
+    mission = make_mission()
+    mission.constraints.require_rth_reserve = False
+    mission.route = [
+        RouteItem(
+            id="east",
+            action=MissionAction.WAYPOINT,
+            lat=mission.planned_home.lat,
+            lon=mission.planned_home.lon + 0.01,
+            altitude_m=120.0,
+        )
+    ]
+    vehicle = make_vehicle()
+    # No turn radius means no materializable arc: the emergency path is sampled
+    # as straight segments, and every metre of it stays at flat cruise power.
+    vehicle.performance.turn_radius_m = None
+
+    result = estimate_mission_distance_time(mission, vehicle)
+
+    assert result.energy is not None
+    assert result.energy.rth_reserve_timeline is not None
+    point = result.energy.rth_reserve_timeline[0]
+    horizontal_wh = (
+        vehicle.energy.cruise_power_w
+        * (point.rth_distance_m / mission.defaults.cruise_speed_mps)
+        / 3600.0
+    )
+    descent_wh = (
+        vehicle.energy.hover_power_w
+        * (
+            (result.legs[0].end_alt_amsl_m - mission.planned_home.altitude_amsl_m)
+            / vehicle.performance.descent_rate_mps
+        )
+        / 3600.0
+    )
+    assert point.rth_energy_wh == pytest.approx(horizontal_wh + descent_wh)
+
+
+def test_load_factor_multiplier_is_bounded_by_a_sustainable_bank_angle() -> None:
+    """1 + tan(bank)**2 diverges; turn_radius_m is bounded only by gt=0.
+
+    At 18 m/s a 5 m radius asks for 81.4 degrees of bank and billed x44.7, and
+    a 1 m radius billed x1092 -- 81.9 kWh for a ten-minute orbit from a 900 Wh
+    pack, with nothing in the result to attribute the factor to. The surcharge
+    is held at its 60 degree value: load factor 2.0, the steepest bank flown as
+    a sustained coordinated manoeuvre.
+    """
+
+    assert _MAX_LOAD_FACTOR_POWER_MULTIPLIER == pytest.approx(4.0)
+
+    for turn_radius_m, expected in (
+        (80.0, 1.0 + (18.0**2 / (9.80665 * 80.0)) ** 2),
+        (20.0, 1.0 + (18.0**2 / (9.80665 * 20.0)) ** 2),
+        (5.0, _MAX_LOAD_FACTOR_POWER_MULTIPLIER),
+        (1.0, _MAX_LOAD_FACTOR_POWER_MULTIPLIER),
+    ):
+        multiplier = sustained_bank_power_multiplier(
+            tas_mps=18.0, turn_radius_m=turn_radius_m
+        )
+        assert multiplier == pytest.approx(expected)
+        assert multiplier <= _MAX_LOAD_FACTOR_POWER_MULTIPLIER
+
+    # The bound must not touch the shipped geometry it was introduced to make
+    # defensible: 80 m at 18 m/s is a 22.4 degree bank.
+    assert sustained_bank_power_multiplier(
+        tas_mps=18.0, turn_radius_m=80.0
+    ) == pytest.approx(1.1706, abs=1e-4)
+
+
+def test_bounded_load_factor_caps_a_fixed_wing_orbit_energy_bill() -> None:
+    """The bound is what a pathological turn_radius_m actually costs the mission."""
+
+    mission = make_mission()
+    mission.constraints.require_rth_reserve = False
+    mission.route = [mission.route[2]]
+    vehicle = make_fw_vehicle()
+    vehicle.performance.turn_radius_m = 1.0
+
+    result = estimate_mission_distance_time(
+        mission, vehicle, options=EstimationOptions(fidelity="v2")
+    )
+
+    assert result.energy is not None
+    dwell = next(
+        leg for leg in result.energy.legs if leg.phase == LegPhase.LOITER_DWELL
+    )
+    assert dwell.power_w == pytest.approx(
+        vehicle.energy.cruise_power_w * _MAX_LOAD_FACTOR_POWER_MULTIPLIER
+    )
+    # Unbounded, this 60 s dwell billed 1092x cruise power.
+    assert dwell.energy_wh < 1_000.0
+
+
+# ---------------------------------------------------------------------------
+# Descent power fallback: hover must actually bound powered descent
+# ---------------------------------------------------------------------------
+
+
+def test_descent_fallback_never_bills_below_the_cruise_number_it_replaced() -> None:
+    """A bucket-shaped power curve lets a Vne-calibrated cruise exceed hover.
+
+    Nothing in the schema forbids it, and returning hover alone then billed a
+    300 W descent where the previous cruise-based fallback billed 450 W --
+    *less* conservative -- while HOVER_POWER_USED_AS_DESCENT_POWER told the
+    operator the substitution was conservative.
+    """
+
+    vehicle = make_vehicle()
+    vehicle.energy.hover_power_w = 300.0
+    vehicle.energy.cruise_power_w = 450.0
+    vehicle.energy.descent_power_w = None
+
+    assert descent_power_fallback_w(vehicle.energy, hover_capable=True) == 450.0
+    # The ordinary case is untouched: hover above cruise still bounds descent.
+    vehicle.energy.hover_power_w = 1200.0
+    assert descent_power_fallback_w(vehicle.energy, hover_capable=True) == 1200.0
+    # A declared descent power still wins outright, and a fixed wing still
+    # descends at cruise.
+    vehicle.energy.descent_power_w = 200.0
+    assert descent_power_fallback_w(vehicle.energy, hover_capable=True) == 200.0
+    vehicle.energy.descent_power_w = None
+    assert descent_power_fallback_w(vehicle.energy, hover_capable=False) == 450.0
+    # A hover-capable profile with no hover power still has nothing to
+    # substitute, and the caller still fails closed on None.
+    vehicle.energy.hover_power_w = None
+    assert descent_power_fallback_w(vehicle.energy, hover_capable=True) is None
+
+
+def test_descent_leg_is_billed_at_the_greater_of_hover_and_cruise() -> None:
+    """The per-leg descent resolver has to agree with the fallback helper."""
+
+    mission = make_mission()
+    mission.constraints.require_rth_reserve = False
+    mission.route = [
+        RouteItem(id="up", action=MissionAction.VTOL_TAKEOFF, altitude_m=120.0),
+        RouteItem(
+            id="down",
+            action=MissionAction.WAYPOINT,
+            lat=52.002,
+            lon=4.002,
+            altitude_m=20.0,
+        ),
+    ]
+    vehicle = make_vehicle()
+    vehicle.energy.hover_power_w = 300.0
+    vehicle.energy.cruise_power_w = 450.0
+    vehicle.energy.climb_power_w = 1500.0
+
+    result = estimate_mission_distance_time(mission, vehicle)
+
+    assert result.energy is not None
+    descending = [
+        leg
+        for leg, kinematic in zip(result.energy.legs, result.legs, strict=True)
+        if kinematic.vertical_delta_m < 0.0
+    ]
+    assert descending
+    for leg in descending:
+        assert leg.power_source == EnergyPowerSource.CRUISE_POWER
+        assert leg.power_w >= 450.0

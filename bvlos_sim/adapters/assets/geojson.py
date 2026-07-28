@@ -91,6 +91,21 @@ def read_geojson_object(
     )
     try:
         parsed = json.loads(raw_bytes.decode("utf-8"))
+    except RecursionError as exc:
+        # The same guard adapters.io.read_and_parse_document applies, and for
+        # the same asset it names as the motivation: "fetched GeoJSON". json's
+        # scanner recurses once per nesting level and raises rather than
+        # crashing, so a hostile geofence, obstacle or landing-zone file is a
+        # bad input (exit 11) and not an unhandled internal error (exit 13).
+        # This loader called json.loads bare, so all three gated-evidence
+        # assets escaped the guard the sibling path enforces.
+        raise error_factory(
+            f"{parse_error_message} Nesting is too deep.",
+            path,
+            GeoJsonLoadStage.PARSE,
+            {"parse_error_type": type(exc).__name__},
+            document,
+        ) from exc
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise error_factory(
             parse_error_message,

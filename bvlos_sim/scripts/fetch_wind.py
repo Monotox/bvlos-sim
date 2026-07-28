@@ -20,10 +20,10 @@ about native model resolution.
 The four API wind heights are AGL at each requested location, but the asset
 schema has one shared AMSL altitude axis. Each location's profile is therefore
 linearly interpolated onto the intersection of the AMSL ranges covered by all
-locations. No vertical extrapolation is permitted; a box with 170 m or more of
-relief has no shared interval and is rejected. The operator must reduce the
-operating area, assess distinct areas separately, or deliberately choose the
-single-point constant-field approximation.
+locations. No vertical extrapolation is permitted; a box with 160 m or more of
+relief leaves no shared interval worth writing and is rejected. The operator
+must reduce the operating area, assess distinct areas separately, or
+deliberately choose the single-point constant-field approximation.
 
 Open-Meteo's free API tier is non-commercial only
 (<https://open-meteo.com/en/terms>: "You may only use the free API services for
@@ -81,6 +81,32 @@ _ALTITUDES_M = [10, 80, 120, 180]
 _MODEL_SELECTION = "best_match (Open-Meteo automatic model selection)"
 _CELL_SELECTION = "nearest"
 
+# Smallest common AMSL band worth writing an altitude axis for, in metres.
+#
+# Rejecting only a mathematically empty interval was not enough: 169.999 m of
+# relief left `[179.999, 180.0]`, a 1 mm-tall axis. That grid loads, reports
+# success and gets listed as an asset, but its ceiling is min(elevation)+180 by
+# construction, so over the high ground in its own box every query at a real
+# operating height fails closed — 30, 60 and 120 m AGL over the 169.999 m
+# corner all raise WindCoverageUnavailable. It is also a constant field wearing
+# a profile's label: both ends interpolate the same pair of source levels.
+#
+# The floor is the lowest level Open-Meteo publishes, 10 m AGL, rather than a
+# round number: that is the finest height this product resolves, so a common
+# interval thinner than it cannot carry vertical structure the source contains.
+# It tightens the refusal threshold from 170 m of relief to 160 m, which is
+# strictly more conservative than the 170 m figure
+# `bvlos_sim/estimator/environment/wind.py` derives its below-floor clamp
+# tolerance from, so that derivation stays a safe over-estimate.
+_MIN_COMMON_ALTITUDE_BAND_M = float(_ALTITUDES_M[0])
+
+# The `--single-point` escape hatch is not called `--single-point` everywhere:
+# `fetch_all.py` exposes the same behaviour as `--wind-single-point`. The
+# relief refusal names a remedy, so it has to name the flag of the command the
+# operator actually ran; `fetch_all` printing "use --single-point" handed them
+# a flag that errors out.
+_SINGLE_POINT_FLAG = "--single-point"
+
 # Open-Meteo documents model resolution across roughly 1--25 km. A 0.1-degree
 # sampling lattice is a practical global-scale default, but it under-samples
 # fine regional models and may repeat coarser cells. It is not a native
@@ -115,6 +141,37 @@ _ELEVATION_SPREAD_WARN_M = 100.0
 
 def _warn(message: str) -> None:
     print(f"Warning: {message}", file=sys.stderr)
+
+
+def departure_hour(value: str) -> int:
+    """Parse an `HH:MM` departure time into the UTC hour it names, or raise.
+
+    Public because `fetch_all.py` must not have its own, looser copy. It did:
+    `int(value.split(":")[0])` accepted `14:30` and silently used 14:00, so the
+    written grid stamped `valid_from: ...T14:00:00Z` — and `time_s = 0`, the
+    instant every wind sample is anchored to — while the operator's mission
+    said `departure_time: 14:30`. Every sample was then up to 59 minutes stale
+    and the asset's own provenance contradicted the mission it was fetched for.
+
+    Open-Meteo publishes wind hourly, so a sub-hour departure cannot be honored
+    by rounding it away in silence. Rejecting it is the only honest option, and
+    both entry points must reject it identically.
+    """
+    try:
+        departure = datetime.strptime(value, "%H:%M")
+    except ValueError as exc:
+        raise ValueError(_departure_time_error(value)) from exc
+    if departure.minute != 0:
+        raise ValueError(_departure_time_error(value))
+    return departure.hour
+
+
+def _departure_time_error(value: str) -> str:
+    return (
+        f"invalid --departure-time '{value}'; expected an exact UTC hour as "
+        "HH:00 (Open-Meteo publishes wind hourly, and time_s=0 in the written "
+        "grid means exactly that hour)"
+    )
 
 
 def _decompose(speed: float, direction_deg: float) -> tuple[float, float]:
@@ -429,7 +486,11 @@ def _vector(
     return [round(east, 4), round(north, 4)]
 
 
-def _common_altitude_axis(elevations: Sequence[float]) -> list[float]:
+def _common_altitude_axis(
+    elevations: Sequence[float],
+    *,
+    single_point_flag: str = _SINGLE_POINT_FLAG,
+) -> list[float]:
     """Build an AMSL axis covered by every location's AGL wind profile.
 
     Each Open-Meteo location supplies 10/80/120/180 m *above its own ground
@@ -439,17 +500,29 @@ def _common_altitude_axis(elevations: Sequence[float]) -> list[float]:
     levels that lie inside the intersection are retained, with both exact
     intersection bounds added so flat terrain preserves the original four
     levels.
+
+    An intersection thinner than `_MIN_COMMON_ALTITUDE_BAND_M` is refused as
+    well as an empty one: it is unusable rather than merely small, and it was
+    being written and advertised as a successful fetch.
     """
     lower = max(elevation + _ALTITUDES_M[0] for elevation in elevations)
     upper = min(elevation + _ALTITUDES_M[-1] for elevation in elevations)
-    if upper - lower <= 1e-6:
+    band = upper - lower
+    if band < _MIN_COMMON_ALTITUDE_BAND_M:
         spread = max(elevations) - min(elevations)
+        found = (
+            "leaving no common AMSL interval"
+            if band <= 0.0
+            else f"leaving only {band:g} m of common AMSL interval"
+        )
         raise ValueError(
-            f"surface elevation spans {spread:g} m, leaving no common AMSL "
-            "interval covered by every 10-180 m AGL wind profile. Reduce the "
-            "operating area, assess distinct terrain bands separately, or use "
-            "--single-point only as an explicit constant-field approximation; "
-            "the fetcher will not vertically extrapolate missing wind."
+            f"surface elevation spans {spread:g} m, {found} covered by every "
+            f"10-180 m AGL wind profile; at least "
+            f"{_MIN_COMMON_ALTITUDE_BAND_M:g} m is required for the axis to be "
+            "usable. Reduce the operating area, assess distinct terrain bands "
+            f"separately, or use {single_point_flag} only as an explicit "
+            "constant-field approximation; the fetcher will not vertically "
+            "extrapolate missing wind."
         )
 
     mean_elevation = sum(elevations) / len(elevations)
@@ -705,6 +778,7 @@ def _build_grid(
     api_tier: str = _FREE_TIER,
     source_url: str = _FORECAST_URL,
     single_point: bool = False,
+    single_point_flag: str = _SINGLE_POINT_FLAG,
 ) -> dict[str, object]:
     """Assemble the wind grid asset from one Open-Meteo response per point.
 
@@ -715,6 +789,9 @@ def _build_grid(
     `single-point constant field` so nothing downstream reads it as resolved.
     For bbox sampling, every location's AGL profile is interpolated to a shared
     AMSL axis over its common covered interval; no location is extrapolated.
+
+    `single_point_flag` names the CLI flag the caller exposes for that escape
+    hatch, so the relief refusal quotes a flag the operator's own command has.
     """
     n_lat, n_lon = len(lats), len(lons)
     if n_lat < 2 or n_lon < 2:
@@ -739,7 +816,9 @@ def _build_grid(
         for index, payload in enumerate(payloads)
     ]
     mean_elevation = round(sum(elevations) / len(elevations), 1)
-    altitude_axis = _common_altitude_axis(elevations)
+    altitude_axis = _common_altitude_axis(
+        elevations, single_point_flag=single_point_flag
+    )
     series = [
         _location_series(payload, index=index) for index, payload in enumerate(payloads)
     ]
@@ -941,8 +1020,12 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--departure-time",
         default="00:00",
-        metavar="HH:MM",
-        help="UTC departure time; sets time_s=0 in output (default: 00:00)",
+        metavar="HH:00",
+        help=(
+            "UTC departure time, on the hour; sets time_s=0 in output "
+            "(default: 00:00). Open-Meteo publishes wind hourly, so a value "
+            "with minutes is rejected rather than silently rounded down"
+        ),
     )
     parser.add_argument(
         "--date",
@@ -1009,15 +1092,9 @@ def main() -> None:
         sys.exit(f"Error: invalid --date value '{args.date}'; expected YYYY-MM-DD")
 
     try:
-        departure = datetime.strptime(args.departure_time, "%H:%M")
-        if departure.minute != 0:
-            raise ValueError
-        dep_hour = departure.hour
-    except ValueError:
-        sys.exit(
-            f"Error: invalid --departure-time '{args.departure_time}'; "
-            "expected an exact UTC hour as HH:00"
-        )
+        dep_hour = departure_hour(args.departure_time)
+    except ValueError as exc:
+        sys.exit(f"Error: {exc}")
 
     _validated_bounds(args)
 

@@ -99,6 +99,38 @@ and this project adheres to semantic versioning once public releases begin.
 
 ### Fixed
 
+- **The SORA footprint terrain check never reconstructed a fixed-wing loiter
+  orbit.** It measured the orbit centre, so terrain under the flown ring was
+  never queried and the 1:1 ground-risk buffer filed to an authority could be
+  hundreds of metres too small. A gorge under the ring moved the reported
+  maximum AGL from 132 m to 432 m.
+- **Return-to-home and divert paths flew Dubins arcs at the vehicle's turn
+  radius but were billed flat cruise power**, while the mission's own turn arcs
+  paid the bank load factor — so the contingency budget was the optimistic one.
+  On a route whose worst return path is 86 % arc, charging the arcs flipped the
+  reserve margin negative. Only arc time is scaled; the straight run is
+  unchanged.
+- **ICAO Class A and B never became keep-out geofences.** An uncoordinated
+  route through Class B got no forbidden zone at all and the file looked
+  complete. Both fetch paths now write them, on the same reasoning the comment
+  already gave for C and D — 14 CFR 91.131, 91.135 and 107.41 all require a
+  clearance the flight has not obtained.
+- **Fetched geofences no longer carry a binding activation window.** openAIP's
+  `activeFrom`/`activeUntil` were written into the fields that remove a zone
+  from conflict checks while the same record declared its time scope
+  unresolved, so a lapsed window silently stopped a restricted area blocking
+  the route. The window is kept for audit and never disarms a keep-out.
+- Landing-zone states printed a divert reserve against the deliverable capacity
+  beside a threshold against nameplate; on a derated pack 156 of 601 states
+  read above a bar they had just failed.
+- The descent fallback now takes the greater of hover and cruise power, so the
+  claim that hover bounds powered descent from above is true rather than
+  assumed; the bank load factor is capped at a 60° sustained bank instead of
+  running to ×1092 on a 1 m declared turn radius; GeoJSON assets get the same
+  nesting guard as every other input instead of crashing to an internal error;
+  and a tile-download failure inside `fetch_all` is summarised rather than
+  aborting the run before wind and landing zones are attempted.
+
 - **A calibration profile fitting `cruise_power_w` alone vouched for the
   coefficients it never fitted.** Clearing `ENERGY_MODEL_UNCALIBRATED` said the
   vehicle's energy model came from observed flight; it was read as saying every

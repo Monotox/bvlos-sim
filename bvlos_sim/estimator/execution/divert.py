@@ -24,9 +24,13 @@ from bvlos_sim.estimator.execution.energy import (
     descent_power_fallback_w,
     mission_isa_temperature_offset_c,
     reserve_percent_of_deliverable,
+    sustained_bank_power_multiplier,
 )
 from bvlos_sim.estimator.execution.spatial import polygon_set_to_geometry_list
-from bvlos_sim.estimator.math.dubins import dubins_path_to_point_m
+from bvlos_sim.estimator.math.dubins import (
+    DubinsPathLengths,
+    dubins_path_lengths_to_point,
+)
 from bvlos_sim.estimator.math.wind_triangle import WindTriangleSolution, solve_wind_triangle
 from bvlos_sim.schemas.mission import MissionPlan
 from bvlos_sim.schemas.vehicle import VehicleProfile
@@ -104,13 +108,17 @@ def compute_divert_estimate(
     nearest_point = _nearest_point_on_geometry(action_lat, action_lon, geometry)
     turn_radius_m = vehicle.performance.turn_radius_m
     if entry_heading_deg is not None and turn_radius_m is not None:
-        distance_m = _dubins_distance_to_geometry_m(
+        lengths = _dubins_path_lengths_to_geometry(
             action_lat, action_lon, entry_heading_deg, turn_radius_m, geometry
         )
     else:
-        distance_m = _geodesic_distance_to_point_m(
-            action_lat, action_lon, nearest_point
+        lengths = DubinsPathLengths(
+            arc_length_m=0.0,
+            straight_length_m=_geodesic_distance_to_point_m(
+                action_lat, action_lon, nearest_point
+            ),
         )
+    distance_m = lengths.total_length_m
 
     tas_mps = _resolve_tas(mission, vehicle)
     if tas_mps is None or tas_mps <= 0:
@@ -180,7 +188,19 @@ def compute_divert_estimate(
         altitude_amsl_m=action_altitude_amsl_m,
         isa_temperature_offset_c=mission_isa_temperature_offset_c(mission),
     )
-    divert_energy_wh = divert_power_w * time_s / SECONDS_PER_HOUR
+    # Only the Dubins entry arc is flown at a sustained bank; the straight run
+    # to the zone keeps flat cruise power. Reported time_s stays the time the
+    # divert actually takes -- the bank costs power, not seconds.
+    divert_energy_wh = (
+        divert_power_w
+        * _bank_weighted_time_s(
+            time_s=time_s,
+            arc_time_s=lengths.arc_length_m / gs_mps,
+            tas_mps=tas_mps,
+            turn_radius_m=turn_radius_m,
+        )
+        / SECONDS_PER_HOUR
+    )
     descent_energy_wh = _terminal_descent_energy_wh(
         vehicle,
         action_altitude_amsl_m=action_altitude_amsl_m,
@@ -300,44 +320,61 @@ def _geodesic_distance_to_point_m(
     return float(distance_m)
 
 
-def _dubins_distance_to_geometry_m(
+def _bank_weighted_time_s(
+    *,
+    time_s: float,
+    arc_time_s: float,
+    tas_mps: float,
+    turn_radius_m: float | None,
+) -> float:
+    """Elapsed time re-weighted so the entry arc pays its load-factor surcharge.
+
+    Returns the time to bill at flat cruise power. The arc portion is scaled by
+    the same factor a mission ``TURN_ARC`` leg pays, and the straight portion is
+    left alone, so the straight run is never over-charged.
+    """
+
+    multiplier = sustained_bank_power_multiplier(
+        tas_mps=tas_mps,
+        turn_radius_m=turn_radius_m,
+    )
+    if multiplier is None or arc_time_s <= 0.0:
+        return time_s
+    arc_time_s = min(arc_time_s, time_s)
+    return time_s - arc_time_s + arc_time_s * multiplier
+
+
+def _dubins_path_lengths_to_geometry(
     lat: float,
     lon: float,
     heading_deg: float,
     turn_radius_m: float,
     geometry: BaseGeometry,
-) -> float:
-    """Dubins path distance from pose (lat, lon, heading) to nearest zone point.
+) -> DubinsPathLengths:
+    """Split the Dubins path from a pose to the nearest zone point.
 
     Uses geodesic-aware sampling in a local East-North frame centred on the
-    vehicle position.
+    vehicle position. The arc and straight runs are kept apart because the
+    divert energy budget charges them at different powers.
     """
-    return _geodesic_dubins_distance_m(lat, lon, heading_deg, turn_radius_m, geometry)
-
-
-def _geodesic_dubins_distance_m(
-    lat: float,
-    lon: float,
-    heading_deg: float,
-    turn_radius_m: float,
-    geometry: BaseGeometry,
-) -> float:
-    """Geodesic-aware Dubins distance from pose to target geometry."""
     state_point = Point(lon, lat)
     if geometry.covers(state_point):
-        return 0.0
+        return DubinsPathLengths(arc_length_m=0.0, straight_length_m=0.0)
 
     candidates = list(_candidate_target_points(state_point, geometry))
     heading_rad = math.radians(heading_deg)
     return min(
-        _dubins_distance_to_target_m(
-            lat,
-            lon,
-            heading_rad,
-            turn_radius_m,
-            candidate,
-        )
-        for candidate in candidates
+        (
+            _dubins_path_lengths_to_target(
+                lat,
+                lon,
+                heading_rad,
+                turn_radius_m,
+                candidate,
+            )
+            for candidate in candidates
+        ),
+        key=lambda lengths: lengths.total_length_m,
     )
 
 
@@ -384,18 +421,18 @@ def _boundary_sample_count(geometry: BaseGeometry) -> int:
     )
 
 
-def _dubins_distance_to_target_m(
+def _dubins_path_lengths_to_target(
     lat: float,
     lon: float,
     heading_rad: float,
     turn_radius_m: float,
     target: Point,
-) -> float:
+) -> DubinsPathLengths:
     fwd_az, _, dist_m = _GEOD.inv(lon, lat, target.x, target.y)
     bearing_rad = math.radians(fwd_az)
     target_e = dist_m * math.sin(bearing_rad)
     target_n = dist_m * math.cos(bearing_rad)
-    return dubins_path_to_point_m(
+    return dubins_path_lengths_to_point(
         0.0, 0.0, heading_rad, target_e, target_n, turn_radius_m
     )
 

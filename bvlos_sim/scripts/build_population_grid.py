@@ -213,12 +213,21 @@ def main() -> None:
 
     # Derived through the same helper the loader cross-checks against, so the
     # emitted metadata cannot drift from what load_population_grid accepts.
-    centre_lat = (args.lat_min + args.lat_max) / 2.0
-    _, effective_resolution_m = grid_cell_extent_m(
-        centre_lat=centre_lat,
+    #
+    # A lat/lon cell is not square: at latitude 52 a 0.01 degree cell is 1113 m
+    # north-south by 685 m east-west. The loader's tolerance band spans both, so
+    # whichever dimension is written is accepted, and the tool used to write the
+    # east-west one while the shipped example asset declares the north-south
+    # one -- the same grid filed to an authority as two different resolutions.
+    # The coarser dimension is the correct one: it is the detail the aggregation
+    # smoothed away, and a cell 1113 m tall cannot resolve anything finer than
+    # that along its long axis, so declaring 685 m overstates the evidence.
+    north_south_m, east_west_m = grid_cell_extent_m(
+        centre_lat=(args.lat_min + args.lat_max) / 2.0,
         step_lat_deg=args.step_deg,
         step_lon_deg=args.step_deg,
     )
+    effective_resolution_m = max(north_south_m, east_west_m)
 
     document = {
         "schema_version": "population-grid.v2",

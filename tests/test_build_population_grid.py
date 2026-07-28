@@ -9,6 +9,7 @@ from bvlos_sim.adapters.assets.population_grid import (
     PopulationGridLoadError,
     load_population_grid,
 )
+from bvlos_sim.estimator.environment.population import grid_cell_extent_m
 from bvlos_sim.scripts import build_population_grid
 
 
@@ -233,10 +234,12 @@ def test_declared_effective_resolution_must_match_the_emitted_grid(
     )
 
     document = yaml.safe_load(output.read_text(encoding="utf-8"))
-    # 0.01 deg of longitude at latitude 52.01 is ~685 m, not the 100 m the
-    # --native-resolution-m flag describes for the source raster.
+    # A 0.01 deg cell at latitude 52.01 is 1113 m north-south by 685 m
+    # east-west, and neither is the 100 m the --native-resolution-m flag
+    # describes for the source raster. The coarser dimension is the one filed:
+    # see test_effective_resolution_declares_the_coarser_cell_dimension.
     assert document["metadata"]["effective_resolution_m"] == pytest.approx(
-        685.3, abs=0.5
+        1113.2, abs=0.5
     )
     assert document["metadata"]["native_resolution_m"] == 100.0
     load_population_grid(output)
@@ -373,3 +376,64 @@ def test_metadata_with_quotes_survives_the_round_trip(
     assert document["metadata"]["authority_assessment_reference"] == "REF-1: it's fine"
     # And the emitted evidence still loads through the real asset loader.
     load_population_grid(out)
+
+
+def test_effective_resolution_declares_the_coarser_cell_dimension(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The tool and the shipped example asset must file the same number.
+
+    A lat/lon cell is not square: 0.01 degrees at latitude 52 is 1113 m
+    north-south by 685 m east-west. The loader's tolerance band spans both, so
+    it accepted either, and the builder wrote the east-west figure while
+    ``examples/missions/assets/pipeline_population_grid.yaml`` declares the
+    north-south one -- the same grid filed to an authority as two different
+    resolutions depending on who produced the file.
+
+    The coarser dimension wins: it is the detail the aggregation smoothed away,
+    and a cell 1113 m tall resolves nothing finer than that along its long axis,
+    so declaring 685 m would overstate the evidence's resolution.
+    """
+
+    source = _asc(tmp_path / "population.asc")
+    output = tmp_path / "grid.yaml"
+    _run(
+        [
+            "52.0",
+            "52.02",
+            "4.0",
+            "4.02",
+            "--step-deg",
+            "0.01",
+            "--input",
+            str(source),
+            "--output",
+            str(output),
+            *_METADATA_ARGS,
+        ],
+        monkeypatch,
+    )
+
+    document = yaml.safe_load(output.read_text(encoding="utf-8"))
+    north_south_m, east_west_m = grid_cell_extent_m(
+        centre_lat=52.01,
+        step_lat_deg=0.01,
+        step_lon_deg=0.01,
+    )
+    assert east_west_m < north_south_m
+    assert document["metadata"]["effective_resolution_m"] == pytest.approx(
+        round(max(north_south_m, east_west_m), 1)
+    )
+    load_population_grid(output)
+
+    shipped = yaml.safe_load(
+        (
+            Path(__file__).resolve().parents[1]
+            / "examples/missions/assets/pipeline_population_grid.yaml"
+        ).read_text(encoding="utf-8")
+    )
+    assert shipped["step_lat_deg"] == 0.01
+    assert shipped["step_lon_deg"] == 0.01
+    assert shipped["metadata"]["effective_resolution_m"] == pytest.approx(
+        document["metadata"]["effective_resolution_m"], abs=0.5
+    )

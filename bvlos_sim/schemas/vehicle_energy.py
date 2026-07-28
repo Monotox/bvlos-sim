@@ -54,7 +54,14 @@ class EnergyModel(BaseModel):
     descent_power_w: FiniteFloat | None = Field(
         default=None,
         gt=0,
-        description="Nominal power draw during descent. Falls back to cruise_power_w if omitted.",
+        description=(
+            "Nominal power draw during descent. When omitted, a hover-capable "
+            "vehicle is billed at the greater of hover_power_w and "
+            "cruise_power_w and a fixed wing at cruise_power_w. The greater of "
+            "the two is used because a bucket-shaped rotorcraft power curve "
+            "lets a cruise value calibrated near Vne exceed hover, and the "
+            "substitution has to stay conservative in that case too."
+        ),
     )
     reference_mass_kg: FiniteFloat | None = Field(
         default=None,

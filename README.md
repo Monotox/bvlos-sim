@@ -107,7 +107,7 @@ back into the power model — without both, the command exits `11`:
 uv run bvlos-sim size-battery \
   examples/real_world/alpine_infeasible.yaml \
   examples/real_world/quadplane_small_battery_sizing.yaml --margin 20
-# Minimum feasible capacity: 153.5 Wh   (with 20 % safety margin: 184.3 Wh)
+# Minimum feasible capacity: 153.9 Wh   (with 20 % safety margin: 184.3 Wh)
 ```
 
 Test contingencies — inject a lost link at a waypoint and assert the divert

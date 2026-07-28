@@ -91,7 +91,7 @@ uv run bvlos-sim size-battery \
 ```
 
 ```text
-SIZED   minimum 153.5 Wh   maximum 900.0 Wh   current 85.0 Wh   recommendation 168.9 Wh
+SIZED   minimum 153.9 Wh   maximum 900.0 Wh   current 85.0 Wh   recommendation 169.3 Wh
 ```
 
 Reducing route demand is the alternative.

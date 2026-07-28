@@ -16,9 +16,9 @@ from shapely.geometry import LineString, Point
 from shapely.geometry.base import BaseGeometry
 from shapely.ops import transform as transform_geometry
 
-from bvlos_sim.estimator.core.enums import GeofenceKind
+from bvlos_sim.estimator.core.enums import GeofenceKind, LegPhase
 from bvlos_sim.estimator.core.geofence import GeofenceZone
-from bvlos_sim.estimator.core.results import MissionEstimate
+from bvlos_sim.estimator.core.results import LegEstimate, MissionEstimate
 from bvlos_sim.estimator.environment.population import PopulationEvidence
 from bvlos_sim.estimator.environment.terrain import TerrainProvider
 from bvlos_sim.estimator.execution.air_risk import (
@@ -85,6 +85,7 @@ def build_sora_assessment(
         mission,
         estimate,
         terrain_provider=terrain_provider,
+        loiter_orbit_radius_m=vehicle.performance.turn_radius_m,
     )
     population_summary = _validated_population_evidence(mission, population_evidence)
     advisories.append(
@@ -263,15 +264,26 @@ def validate_ground_risk_footprint(
     estimate: MissionEstimate,
     *,
     terrain_provider: TerrainProvider | None,
+    loiter_orbit_radius_m: float | None = None,
 ) -> GroundRiskFootprint:
     """Public seam over the SORA footprint invariants.
 
     The estimate path gates a `GO` on the same declared footprint the `sora`
     command assesses, so both must judge it by one set of rules. Raises
     ``ValueError`` describing the first invariant the footprint fails.
+
+    ``loiter_orbit_radius_m`` is ``vehicle.performance.turn_radius_m``. A
+    fixed-wing loiter dwell is stored as a zero-displacement leg at the orbit
+    centre, so without the radius the terrain under the ring the aircraft
+    actually flies cannot be reached. A caller that has no vehicle to hand may
+    omit it; the check then refuses a route containing such an orbit rather
+    than measuring the height above the centre point.
     """
     return _validated_ground_risk_footprint(
-        mission, estimate, terrain_provider=terrain_provider
+        mission,
+        estimate,
+        terrain_provider=terrain_provider,
+        loiter_orbit_radius_m=loiter_orbit_radius_m,
     )
 
 
@@ -280,6 +292,7 @@ def _validated_ground_risk_footprint(
     estimate: MissionEstimate,
     *,
     terrain_provider: TerrainProvider | None,
+    loiter_orbit_radius_m: float | None = None,
 ) -> GroundRiskFootprint:
     if mission.sora is None or mission.sora.ground_risk_footprint is None:
         raise ValueError(
@@ -297,6 +310,7 @@ def _validated_ground_risk_footprint(
         estimate,
         terrain_provider=terrain_provider,
         corridor_half_width_m=footprint.total_buffer_m,
+        loiter_orbit_radius_m=loiter_orbit_radius_m,
     )
     required_maximum_height_agl_m = (
         resolved_route_max_agl_m + footprint.vertical_contingency_margin_m
@@ -355,11 +369,55 @@ def _accepts_corridor_half_width(method: object) -> bool:
     }
 
 
+def _leg_footprint_coordinates(
+    leg: LegEstimate,
+    *,
+    geod: Geod,
+    loiter_orbit_radius_m: float | None,
+) -> tuple[tuple[float, float], ...]:
+    """Return the (lon, lat) ground track this leg has to be measured over.
+
+    A materialized leg already stores its own path. A fixed-wing loiter dwell
+    does not: it is stored as a zero-displacement leg at the orbit *centre*
+    carrying the flown arc length, so the start/end fallback collapses it to a
+    point the aircraft never overflies and never asks about the ground under
+    the ring at ``turn_radius_m``. ``route_leg_samples`` is the sampler that
+    already reconstructs that ring for the airspace-class check in this module,
+    and it is reused here rather than re-derived, so the two checks cannot
+    disagree about where the aircraft goes.
+
+    Sampling one leg at a time keeps every other leg's terrain queries exactly
+    as they were: only the loiter dwells change.
+    """
+
+    if leg.path_coordinates is not None:
+        return leg.path_coordinates
+    if leg.phase == LegPhase.LOITER_DWELL:
+        try:
+            samples = route_leg_samples(
+                (leg,),
+                geod=geod,
+                max_segment_length_m=None,
+                loiter_orbit_radius_m=loiter_orbit_radius_m,
+            )[0]
+        except SpatialSamplingError as exc:
+            raise ValueError(
+                "the declared ground-risk footprint cannot be checked against "
+                f"the terrain under the loiter the route flies: {exc}"
+            ) from exc
+        return tuple((sample.lon, sample.lat) for sample in samples)
+    return (
+        (leg.start_lon, leg.start_lat),
+        (leg.end_lon, leg.end_lat),
+    )
+
+
 def _conservative_route_max_agl_m(
     estimate: MissionEstimate,
     *,
     terrain_provider: TerrainProvider | None,
     corridor_half_width_m: float = 0.0,
+    loiter_orbit_radius_m: float | None = None,
 ) -> float:
     """Return the maximum height AGL over the terrain beneath the footprint.
 
@@ -378,6 +436,12 @@ def _conservative_route_max_agl_m(
     uses. Where the widened corridor leaves terrain coverage the provider
     returns ``None`` and this raises, rather than falling back to the
     centreline: an unproven footprint is not a validated one.
+
+    ``loiter_orbit_radius_m`` is ``vehicle.performance.turn_radius_m``, needed
+    to reconstruct a fixed-wing loiter's orbit ring. Omitting it refuses a
+    route containing such an orbit for the same reason: the ground under the
+    ring is ground the aircraft overflies, and the orbit centre does not prove
+    anything about it.
     """
 
     if terrain_provider is None:
@@ -404,11 +468,13 @@ def _conservative_route_max_agl_m(
     geod = Geod(ellps="WGS84")
     maximum_agl_m = float("-inf")
     for leg in estimate.legs:
-        # path_coordinates are stored (lon, lat); the fallback keeps that order
-        # so the unpacking below cannot transpose a materialized turn arc.
-        coordinates = leg.path_coordinates or (
-            (leg.start_lon, leg.start_lat),
-            (leg.end_lon, leg.end_lat),
+        # path_coordinates are stored (lon, lat); every fallback keeps that
+        # order so the unpacking below cannot transpose a materialized turn arc
+        # or a reconstructed loiter orbit.
+        coordinates = _leg_footprint_coordinates(
+            leg,
+            geod=geod,
+            loiter_orbit_radius_m=loiter_orbit_radius_m,
         )
         if len(coordinates) == 1:
             coordinates = (coordinates[0], coordinates[0])

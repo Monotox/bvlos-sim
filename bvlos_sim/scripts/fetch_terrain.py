@@ -261,7 +261,12 @@ def main() -> None:
             args.step_deg,
             void_policy=args.void_policy,
         )
-    except (RuntimeError, ValueError) as exc:
+    except Exception as exc:  # noqa: BLE001 - see comment
+        # Deliberately broad, for the same reason as the handler in
+        # `fetch_all.py`: `srtm.py` signals a failed tile download with a bare
+        # `Exception` ("Cannot retrieve %s" / "Connection to %s failed
+        # (timeout)", srtm/data.py), so a narrower clause turns the most
+        # ordinary terrain failure into a traceback instead of an error line.
         sys.exit(f"Error: {exc}")
 
     grid = {

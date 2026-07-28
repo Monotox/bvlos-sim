@@ -11,6 +11,7 @@ from bvlos_sim.estimator.core.results import EnergyEstimate, EnergyLegEstimate
 from bvlos_sim.estimator.environment.wind import ConstantWindProvider
 from bvlos_sim.estimator.execution.divert import compute_divert_estimate
 from bvlos_sim.estimator.execution.scenario import run_scenario
+from bvlos_sim.estimator.math.dubins import geodesic_dubins_path_lengths
 from bvlos_sim.schemas.scenario import ScenarioPlan
 from tests.helpers import make_mission, make_vehicle
 
@@ -1043,3 +1044,86 @@ def test_unavailable_divert_reserve_percent_uses_the_same_denominator() -> None:
     assert result.is_feasible is False
     assert result.reserve_after_divert_wh == pytest.approx(630.0)
     assert result.reserve_after_divert_percent == pytest.approx(100.0)
+
+
+# ---------------------------------------------------------------------------
+# Sustained-bank load factor on the divert entry arc
+# ---------------------------------------------------------------------------
+
+
+def test_divert_arc_pays_the_load_factor_the_straight_run_does_not() -> None:
+    """A divert flies its entry arc at turn_radius_m, not wings level.
+
+    ``_load_factor_power_multiplier`` gates on ``leg.phase`` and a divert
+    segment is never a ``LegEstimate``, so a mission TURN_ARC leg paid the
+    n**2 surcharge while the divert -- a contingency budget -- did not. Only
+    the arc pays: the straight run to the zone stays at flat cruise power.
+    """
+
+    vehicle = make_vehicle()
+    result = _high_divert(entry_heading_deg=180.0)
+
+    lengths = geodesic_dubins_path_lengths(
+        Geod(ellps="WGS84"),
+        start_lat=52.0,
+        start_lon=4.0,
+        heading_deg=180.0,
+        target_lat=52.01,
+        target_lon=4.0,
+        turn_radius_m=vehicle.performance.turn_radius_m,
+    )
+    assert lengths.arc_length_m > 0.0
+    assert result.distance_m == pytest.approx(lengths.total_length_m)
+
+    tan_bank = vehicle.performance.cruise_speed_mps**2 / (
+        9.80665 * vehicle.performance.turn_radius_m
+    )
+    multiplier = 1.0 + tan_bank**2
+    groundspeed_mps = vehicle.performance.cruise_speed_mps
+    billed_transit_wh = (
+        vehicle.energy.cruise_power_w
+        * (lengths.straight_length_m + lengths.arc_length_m * multiplier)
+        / groundspeed_mps
+        / 3600.0
+    )
+    flat_transit_wh = (
+        vehicle.energy.cruise_power_w * result.time_s / 3600.0
+    )
+    descent_wh = (
+        vehicle.energy.hover_power_w * ((412.0 - 12.0) / 2.0) / 3600.0
+    )
+
+    assert result.energy_wh == pytest.approx(billed_transit_wh + descent_wh)
+    assert result.energy_wh > flat_transit_wh + descent_wh
+    # The bank costs power, not seconds: reported time is still the true one.
+    assert result.time_s == pytest.approx(result.distance_m / groundspeed_mps)
+
+
+def test_divert_without_a_turn_radius_is_still_billed_flat() -> None:
+    """No arc, no surcharge: the straight portion is never over-charged."""
+
+    vehicle = make_vehicle()
+    vehicle.performance.turn_radius_m = None
+    zone = LandingZone.model_validate(
+        {
+            "id": "lz",
+            "altitude_amsl_m": 12.0,
+            "geometry": {"points": [{"lat": 52.01, "lon": 4.0}]},
+        }
+    )
+    result = compute_divert_estimate(
+        action_lat=52.0,
+        action_lon=4.0,
+        action_at_timeline_index=0,
+        target_zone_id="lz",
+        landing_zones=[zone],
+        energy=_divert_energy(),
+        mission=make_mission(),
+        vehicle=vehicle,
+        entry_heading_deg=180.0,
+        action_altitude_amsl_m=412.0,
+    )
+
+    transit_wh = vehicle.energy.cruise_power_w * result.time_s / 3600.0
+    descent_wh = vehicle.energy.hover_power_w * ((412.0 - 12.0) / 2.0) / 3600.0
+    assert result.energy_wh == pytest.approx(transit_wh + descent_wh)

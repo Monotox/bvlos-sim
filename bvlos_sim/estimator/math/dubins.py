@@ -49,6 +49,12 @@ class DubinsPathSegment:
     midpoint_y: float
     track_deg: float
     length_m: float
+    # A constant-radius turn is flown at a sustained bank, so the wings carry
+    # more than the aircraft's weight for its whole length and it does not cost
+    # what wings-level cruise costs. The distinction is invisible from the
+    # geometry once a path is sampled into midpoint segments, so the sampler
+    # records it here; energy.py is the consumer.
+    is_arc: bool = False
 
 
 def _right_center(x: float, y: float, theta: float, r: float) -> tuple[float, float]:
@@ -187,6 +193,59 @@ def dubins_path_to_point(
     return min(candidates, key=lambda path: path.total_length_m, default=None)
 
 
+@dataclass(frozen=True)
+class DubinsPathLengths:
+    """The arc and straight portions of a path, kept apart on purpose.
+
+    A caller that only wants a distance can add them, and ``total_length_m``
+    does. A caller that has to *cost* the path cannot: the arc is flown at a
+    sustained bank and the straight is not, so charging one number at one power
+    either over-charges the straight or under-charges the arc.
+    """
+
+    arc_length_m: float
+    straight_length_m: float
+
+    @property
+    def total_length_m(self) -> float:
+        return self.arc_length_m + self.straight_length_m
+
+
+def dubins_path_lengths_to_point(
+    x: float,
+    y: float,
+    heading_rad: float,
+    target_x: float,
+    target_y: float,
+    turn_radius_m: float,
+) -> DubinsPathLengths:
+    """Split the shortest Dubins path to a point into its arc and straight runs.
+
+    Falls back to the straight-line Euclidean distance, reported as an entirely
+    straight path, under exactly the conditions :func:`dubins_path_to_point_m`
+    does: a non-positive turn radius, or a target inside both turn circles.
+    """
+
+    if turn_radius_m > 0.0:
+        path = dubins_path_to_point(
+            x,
+            y,
+            heading_rad,
+            target_x,
+            target_y,
+            turn_radius_m,
+        )
+        if path is not None:
+            return DubinsPathLengths(
+                arc_length_m=path.arc_length_m,
+                straight_length_m=path.straight_length_m,
+            )
+    return DubinsPathLengths(
+        arc_length_m=0.0,
+        straight_length_m=math.hypot(target_x - x, target_y - y),
+    )
+
+
 def dubins_path_to_point_m(
     x: float,
     y: float,
@@ -255,6 +314,7 @@ def sample_dubins_path(
                     midpoint_y=midpoint_y,
                     track_deg=track_deg,
                     length_m=arc_segment_length_m,
+                    is_arc=True,
                 )
             )
 
@@ -279,6 +339,35 @@ def sample_dubins_path(
     return tuple(segments)
 
 
+def geodesic_dubins_path_lengths(
+    geod: Geod,
+    *,
+    start_lat: float,
+    start_lon: float,
+    heading_deg: float,
+    target_lat: float,
+    target_lon: float,
+    turn_radius_m: float,
+) -> DubinsPathLengths:
+    """Split a local-tangent-plane Dubins path between geodetic points."""
+
+    forward_azimuth_deg, _, distance_m = geod.inv(
+        start_lon,
+        start_lat,
+        target_lon,
+        target_lat,
+    )
+    bearing_rad = math.radians(forward_azimuth_deg)
+    return dubins_path_lengths_to_point(
+        0.0,
+        0.0,
+        math.radians(heading_deg),
+        distance_m * math.sin(bearing_rad),
+        distance_m * math.cos(bearing_rad),
+        turn_radius_m,
+    )
+
+
 def geodesic_dubins_path_to_point_m(
     geod: Geod,
     *,
@@ -291,20 +380,12 @@ def geodesic_dubins_path_to_point_m(
 ) -> float:
     """Return a local-tangent-plane Dubins distance between geodetic points."""
 
-    forward_azimuth_deg, _, distance_m = geod.inv(
-        start_lon,
-        start_lat,
-        target_lon,
-        target_lat,
-    )
-    bearing_rad = math.radians(forward_azimuth_deg)
-    target_east_m = distance_m * math.sin(bearing_rad)
-    target_north_m = distance_m * math.cos(bearing_rad)
-    return dubins_path_to_point_m(
-        0.0,
-        0.0,
-        math.radians(heading_deg),
-        target_east_m,
-        target_north_m,
-        turn_radius_m,
-    )
+    return geodesic_dubins_path_lengths(
+        geod,
+        start_lat=start_lat,
+        start_lon=start_lon,
+        heading_deg=heading_deg,
+        target_lat=target_lat,
+        target_lon=target_lon,
+        turn_radius_m=turn_radius_m,
+    ).total_length_m

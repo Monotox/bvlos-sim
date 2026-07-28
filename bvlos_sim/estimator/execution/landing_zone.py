@@ -171,7 +171,17 @@ def evaluate_landing_zone_reachability(
         checked_zone_count=len(compiled_zones),
         checked_state_count=len(states),
         max_allowed_distance_m=max_distance_m,
-        reserve_threshold_percent=energy.reserve_threshold_percent,
+        # Re-expressed against the deliverable capacity, because every state in
+        # this same object measures reserve_after_divert_percent against it.
+        # energy.reserve_threshold_percent is a percentage of the *nameplate*
+        # capacity by design, so passing it through put two denominators in one
+        # object: on a 900 Wh pack at usable_capacity_fraction 0.5 with a 25 %
+        # threshold, 156 of 601 states printed a divert reserve of ~49.9 %
+        # above a "25.00" threshold they had just failed on the Wh figures.
+        reserve_threshold_percent=reserve_percent_of_deliverable(
+            energy.reserve_threshold_wh,
+            deliverable_capacity_wh=energy.deliverable_capacity_wh,
+        ),
         reserve_threshold_wh=energy.reserve_threshold_wh,
         unavailable_zone_ids=sorted(all_unavailable),
         states=states,

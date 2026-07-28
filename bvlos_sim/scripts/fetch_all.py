@@ -4,7 +4,14 @@ Writes three asset files ready to paste into the `assets:` section of a
 mission YAML. Install the optional helpers with `pip install 'bvlos-sim[scripts]'`.
 
 Example:
-    uv run python bvlos_sim/scripts/fetch_all.py 47.05 8.30 --departure-time 14:00
+    uv run python bvlos_sim/scripts/fetch_all.py 47.05 8.30 \
+        --departure-time 14:00 --wind-single-point
+
+`--wind-single-point` is not decoration in that example. The default 0.15-degree
+radius around 47.05, 8.30 is central Switzerland, where the box holds about
+1,560 m of relief; bbox sampling refuses it rather than extrapolate, so without
+the flag this command writes terrain and landing zones and reports the wind
+under FAILED. Low-relief areas need no flag.
 
 Output:
     terrain.yaml, wind_grid.yaml, landing_zones.geojson (in --output-dir)
@@ -57,9 +64,15 @@ from fetch_wind import _fetch as _fetch_wind  # noqa: E402
 from fetch_wind import _forecast_url as _wind_forecast_url  # noqa: E402
 from fetch_wind import _grid_points  # noqa: E402
 from fetch_wind import _validate_grid_point_count  # noqa: E402
+from fetch_wind import departure_hour as _departure_hour  # noqa: E402
 from fetch_wind import requests as _requests  # noqa: E402
 from fetch_landing_zones import _query as _query_lz  # noqa: E402
 from fetch_landing_zones import _to_feature  # noqa: E402
+
+# This command's name for `fetch_wind.py --single-point`. The wind fetch quotes
+# it back when relief leaves no usable common AMSL band, so the remedy names a
+# flag of the command that printed the message.
+_WIND_SINGLE_POINT_FLAG = "--wind-single-point"
 
 
 def _bbox(lat: float, lon: float, radius: float) -> tuple[float, float, float, float]:
@@ -122,8 +135,12 @@ def main() -> None:
     parser.add_argument(
         "--departure-time",
         default="00:00",
-        metavar="HH:MM",
-        help="UTC departure time; sets time_s=0 in wind output (default: 00:00)",
+        metavar="HH:00",
+        help=(
+            "UTC departure time, on the hour; sets time_s=0 in wind output "
+            "(default: 00:00). Open-Meteo publishes wind hourly, so a value "
+            "with minutes is rejected rather than silently rounded down"
+        ),
     )
     parser.add_argument(
         "--date",
@@ -156,7 +173,8 @@ def main() -> None:
             "model resolution: Open-Meteo best_match varies roughly 1-25 km, "
             "and returned source-cell centres are recorded in metadata. "
             "The fetch fails rather than vertically extrapolating if terrain "
-            "relief leaves no AMSL interval covered by every AGL profile"
+            "relief leaves no usable AMSL interval covered by every AGL "
+            f"profile; {_WIND_SINGLE_POINT_FLAG} is the explicit way through"
         ),
     )
     parser.add_argument(
@@ -216,14 +234,13 @@ def main() -> None:
     except ValueError:
         sys.exit(f"Error: invalid --date value '{args.date}'; expected YYYY-MM-DD")
 
+    # Shared with fetch_wind.py rather than re-parsed here: this command used to
+    # keep only the hour, so `--departure-time 14:30` was accepted and wrote a
+    # grid whose provenance said 14:00.
     try:
-        dep_hour = int(args.departure_time.split(":")[0])
-        if not 0 <= dep_hour <= 23:
-            raise ValueError
-    except (ValueError, IndexError):
-        sys.exit(
-            f"Error: invalid --departure-time '{args.departure_time}'; expected HH:MM (00–23)"
-        )
+        dep_hour = _departure_hour(args.departure_time)
+    except ValueError as exc:
+        sys.exit(f"Error: {exc}")
 
     if args.window_hours <= 0:
         sys.exit("Error: --window-hours must be positive")
@@ -278,10 +295,20 @@ def main() -> None:
                 args.step_deg,
                 void_policy=args.void_policy,
             )
-        except (RuntimeError, ValueError) as exc:
+        except Exception as exc:  # noqa: BLE001 - see comment
             # One unavailable asset must not discard the ones already fetched.
             # It must not be advertised as fetched either, so it is recorded
             # here and repeated in the summary rather than only warned about.
+            #
+            # Deliberately broad. `srtm.py` raises a bare `Exception` when a
+            # tile download fails ("Cannot retrieve %s" / "Connection to %s
+            # failed (timeout)", srtm/data.py), which is the single most likely
+            # terrain failure there is and the one this summary exists for.
+            # Catching (RuntimeError, ValueError) let a flaky mirror abort the
+            # whole run with a traceback: no assets: block, no FAILED list, and
+            # wind and landing zones never attempted. A wrong exception type in
+            # a third-party download helper must not cost the operator the two
+            # assets that would have succeeded.
             failures.append(f"terrain: {exc}")
             print(f"Warning: terrain skipped - {exc}", file=sys.stderr)
         else:
@@ -371,6 +398,7 @@ def main() -> None:
             api_tier=_COMMERCIAL_TIER if api_key else _FREE_TIER,
             source_url=_wind_forecast_url(target_date, api_key=api_key or None),
             single_point=args.wind_single_point,
+            single_point_flag=_WIND_SINGLE_POINT_FLAG,
         )
     except (OSError, RuntimeError, ValueError) as exc:
         failures.append(f"wind: {exc}")

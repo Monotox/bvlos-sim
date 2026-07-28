@@ -72,14 +72,39 @@ _OPENAIP_MAX_PAGES = 100
 
 _OVERPASS_URL = _overpass.DEFAULT_URL
 
-# Airspace an uncoordinated BVLOS flight must stay out of. Class C and D
-# control zones need an ATC clearance the flight has not obtained, so they are
-# keep-outs in exactly the same operational sense as restricted, prohibited and
-# danger areas. openAIP records the ICAO class under `icaoClass` and the area
-# type under `type`, both as integer enums; Overpass tags both as `icao:class`,
-# where R and P are restricted and prohibited areas.
-_KEEP_OUT_LABELS = {"C", "D", "RESTRICTED", "PROHIBITED", "DANGER"}
-_OVERPASS_KEEP_OUT_CLASSES = {"C", "D", "R", "P"}
+# Airspace an uncoordinated BVLOS flight must stay out of. Class A, B, C and D
+# all need an ATC clearance the flight has not obtained, so they are keep-outs
+# in exactly the same operational sense as restricted, prohibited and danger
+# areas:
+#
+#   * Class A — "Operations may be conducted only under an ATC clearance
+#     received prior to entering the airspace" (14 CFR 91.135(a),
+#     https://www.ecfr.gov/current/title-14/section-91.135);
+#   * Class B — "The operator must receive an ATC clearance from the ATC
+#     facility having jurisdiction for that area before operating an aircraft
+#     in that area" (14 CFR 91.131(a)(1),
+#     https://www.ecfr.gov/current/title-14/section-91.131);
+#   * and for a small UAS specifically, "No person may operate a small unmanned
+#     aircraft in Class B, Class C, or Class D airspace … unless that person has
+#     prior authorization from Air Traffic Control" (14 CFR 107.41,
+#     https://www.ecfr.gov/current/title-14/section-107.41).
+#
+# That argument is the same one this list already made for C and D, so leaving
+# A and B out wrote no forbidden zone at all for the busiest airspace there is —
+# in the US, Class B runs from the surface to 10,000 ft around the primary
+# airports — while the file still looked complete.
+#
+# Class E is deliberately not here. 14 CFR 107.41 covers only the *surface
+# area* of Class E designated for an airport, which neither source labels
+# distinguishably from the Class E that blankets everything above 1,200 ft AGL;
+# writing all of Class E as `forbidden` would ground missions in ordinary
+# airspace. See the coverage caveat in the written metadata.
+#
+# openAIP records the ICAO class under `icaoClass` and the area type under
+# `type`, both as integer enums; Overpass tags both as `icao:class`, where R
+# and P are restricted and prohibited areas.
+_KEEP_OUT_LABELS = {"A", "B", "C", "D", "RESTRICTED", "PROHIBITED", "DANGER"}
+_OVERPASS_KEEP_OUT_CLASSES = {"A", "B", "C", "D", "R", "P"}
 _KEEP_OUT_KIND = "forbidden"
 _SUPPORTED_GEOMETRY_TYPES = {"Polygon", "MultiPolygon"}
 
@@ -138,12 +163,11 @@ _OPENAIP_TYPES = {
     36: "MCTR",
 }
 
-_TIME_WINDOW_SOURCE_KEYS = {
+_SOURCE_TIME_WINDOW_KEYS = {
     "active_from": ("active_from", "activeFrom", "valid_from", "validFrom"),
     "active_until": ("active_until", "activeUntil", "valid_until", "validUntil"),
     "recurrence": ("recurrence",),
 }
-_SUPPORTED_RECURRENCES = {"daily", "weekdays"}
 
 
 class OpenAipError(RuntimeError):
@@ -164,23 +188,43 @@ def _object_list(value: object) -> list[object]:
     return value
 
 
-def _time_window_properties(source: dict[str, object]) -> dict[str, str]:
-    """Return estimator time-window properties copied from source metadata."""
-    properties: dict[str, str] = {}
-    for target_key, source_keys in _TIME_WINDOW_SOURCE_KEYS.items():
+def _source_time_window(source: dict[str, object]) -> dict[str, str]:
+    """Return the source's own activation window, for audit only.
+
+    These values used to be written as the estimator's `active_from`,
+    `active_until` and `recurrence` properties, which are *binding*: a zone
+    whose window does not overlap the flight is dropped from route conflict
+    checks entirely. That failed open. A restricted area whose openAIP
+    `activeUntil` had lapsed silently stopped blocking the route, while the
+    very same feature recorded `time_scope_resolved: false` and the SORA layer
+    — reading one file, reaching the opposite conclusion — correctly kept
+    treating the zone's scope as unresolved and advisory.
+
+    Fail closed instead: the fetcher no longer manufactures a binding exemption
+    out of source metadata it cannot verify. It has no ground to. openAIP's
+    schema documents `activeFrom`/`activeUntil` as bare date-times with no
+    stated semantics, and puts the actual recurring schedule in a separate
+    `hoursOfOperation` object plus a `byNotam` flag that this fetcher does not
+    read at all (https://api.core.openaip.net/api/schemas/response/airspace/
+    airspace-schema.json). A lapsed `activeUntil` in a crowd-sourced dataset
+    with no currency guarantee is evidence the record may be stale, which is a
+    reason to keep the keep-out, not to drop it. The window is preserved
+    verbatim under `airspace_class_source_scope` so a reviewer still sees it,
+    exactly as the unconvertible vertical limits are.
+
+    Hand-authored geofence files can still set the binding properties; the
+    estimator's support for them is unchanged. Only this fetcher stops
+    inventing them.
+    """
+    window: dict[str, str] = {}
+    for target_key, source_keys in _SOURCE_TIME_WINDOW_KEYS.items():
         raw_value = next(
             (source[key] for key in source_keys if key in source),
             None,
         )
-        if raw_value is None:
-            continue
-        value = str(raw_value)
-        if target_key == "recurrence":
-            value = value.lower()
-            if value not in _SUPPORTED_RECURRENCES:
-                continue
-        properties[target_key] = value
-    return properties
+        if raw_value is not None:
+            window[target_key] = str(raw_value)
+    return window
 
 
 def _openaip_records(payload: dict[str, object]) -> list[object]:
@@ -346,7 +390,6 @@ def _openaip_feature(record: dict[str, object]) -> dict[str, object] | None:
     source_scope = _openaip_source_scope(properties)
     if source_scope:
         output_properties["airspace_class_source_scope"] = source_scope
-    output_properties.update(_time_window_properties(properties))
     feature: dict[str, object] = {
         "type": "Feature",
         "geometry": geometry,
@@ -368,6 +411,11 @@ def _openaip_source_scope(properties: dict[str, object]) -> dict[str, object]:
     AMSL fields without terrain or pressure context. Retain the exact objects
     for audit instead of dropping them or guessing; SORA class evidence treats
     the resulting altitude/time relevance as unresolved and advisory.
+
+    The source activation window is retained here for the same reason and on
+    the same terms — see `_source_time_window`. Keeping it inside this object
+    is what makes `time_scope_resolved: false` true of the whole feature: no
+    binding time property is written anywhere else in it.
     """
 
     scope: dict[str, object] = {
@@ -380,6 +428,9 @@ def _openaip_source_scope(properties: dict[str, object]) -> dict[str, object]:
     ):
         if source_key in properties:
             scope[target_key] = properties[source_key]
+    time_window = _source_time_window(properties)
+    if time_window:
+        scope["source_time_window"] = time_window
     return scope
 
 
@@ -475,7 +526,7 @@ def _overpass_elements(
     query = (
         "[out:json];\n"
         "(\n"
-        f'  way["boundary"="aeronautical"]["icao:class"~"^(C|D|R|P)$"]({bbox});\n'
+        f'  way["boundary"="aeronautical"]["icao:class"~"^(A|B|C|D|R|P)$"]({bbox});\n'
         ");\n"
         "out geom;\n"
     )
@@ -511,12 +562,20 @@ def _way_to_feature(element: dict[str, object]) -> dict[str, object] | None:
     if ring[0] != ring[-1]:
         ring.append(ring[0])
 
-    properties = {
+    properties: dict[str, object] = {
         "kind": kind,
         "name": _overpass_name(tags),
         "airspace_class": _overpass_airspace_class(tags),
     }
-    properties.update(_time_window_properties(tags))
+    # Same fail-closed rule as the openAIP path: an OSM activation tag is
+    # recorded, never turned into a binding exemption from conflict checks.
+    time_window = _source_time_window(tags)
+    if time_window:
+        properties["airspace_class_source_scope"] = {
+            "vertical_scope_resolved": False,
+            "time_scope_resolved": False,
+            "source_time_window": time_window,
+        }
     feature: dict[str, object] = {
         "type": "Feature",
         "geometry": {"type": "Polygon", "coordinates": [ring]},
@@ -545,9 +604,9 @@ def _node_coordinate(node: object) -> list[float] | None:
 def _overpass_kind(tags: dict[str, object]) -> str | None:
     """Map an Overpass icao:class tag to a geofence kind, or None to skip it.
 
-    The Overpass query already restricts the result to classes C, D, R and P,
-    so every element that reaches this function is normally a keep-out. The
-    membership test is still applied so a hand-built or future query cannot
+    The Overpass query already restricts the result to classes A, B, C, D, R
+    and P, so every element that reaches this function is normally a keep-out.
+    The membership test is still applied so a hand-built or future query cannot
     smuggle uncontrolled airspace into the file as a keep-out zone.
     """
     if _overpass_airspace_class(tags).upper() in _OVERPASS_KEEP_OUT_CLASSES:
@@ -601,11 +660,21 @@ def _geofence_metadata(args: argparse.Namespace, *, endpoint: str) -> dict[str, 
             if openaip
             else sorted(_OVERPASS_KEEP_OUT_CLASSES),
             "coverage_caveat": (
-                "openAIP airspace within the requested bbox; only keep-out "
-                "airspace is written"
-                if openaip
-                else "Overpass way-based airspace only; relation-based zones "
-                "(most CTR/TMA) are not present"
+                (
+                    "openAIP airspace within the requested bbox; only the "
+                    "classes and area types in keep_out_policy are written"
+                    if openaip
+                    else "Overpass way-based airspace only; relation-based "
+                    "zones (most CTR/TMA) are not present, and only the "
+                    "classes in keep_out_policy are written"
+                )
+                # Named because its absence is otherwise invisible: neither
+                # source labels the surface area of Class E designated for an
+                # airport (14 CFR 107.41) distinguishably from the Class E
+                # that blankets everything above 1,200 ft AGL, so no Class E
+                # is written and that one keep-out has to be checked by hand.
+                + ". Class E is not written at all, so a Class E surface area "
+                "around an airport is absent from this file"
             ),
         },
     )

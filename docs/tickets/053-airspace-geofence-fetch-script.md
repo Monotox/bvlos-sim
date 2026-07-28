@@ -31,7 +31,7 @@ The Overpass fallback uses `boundary=aeronautical` + `icao:class` tags:
 ```text
 [out:json];
 (
-  way["boundary"="aeronautical"]["icao:class"~"^(C|D|R|P)$"](<bbox>);
+  way["boundary"="aeronautical"]["icao:class"~"^(A|B|C|D|R|P)$"](<bbox>);
 );
 out geom;
 ```
@@ -51,7 +51,7 @@ uv run python scripts/fetch_geofences.py <lat_min> <lat_max> <lon_min> <lon_max>
 - Requires `--api-key` before any network call when `--source openaip`.
 - Walks the Core API's paginated `items` envelope and decodes its integer
   `icaoClass` / `type` enums.
-- Writes Class C/D and restricted/prohibited/danger areas as `"forbidden"`,
+- Writes Class A/B/C/D and restricted/prohibited/danger areas as `"forbidden"`,
   preserving the decoded `airspace_class` label; ordinary airspace is skipped
   rather than misrepresented as a keep-out.
 - Skips non-Polygon and non-MultiPolygon features.
@@ -65,7 +65,7 @@ uv run python scripts/fetch_geofences.py <lat_min> <lat_max> <lon_min> <lon_max>
   broader structured coverage and to authoritative current sources for the
   actual flight briefing.
 - Converts way geometry nodes into closed GeoJSON Polygon rings.
-- Maps `icao:class` C/D/R/P to `"forbidden"`; other classes are skipped.
+- Maps `icao:class` A/B/C/D/R/P to `"forbidden"`; other classes are skipped.
 - Skips ways with fewer than three geometry nodes.
 
 ## Updated Alpine Demo

@@ -183,23 +183,23 @@
           "energy_remaining_before_rth_wh": 883.33333333,
           "is_feasible": true,
           "leg_index": 1,
-          "reserve_after_rth_wh": 859.74910225,
-          "reserve_margin_wh": 634.74910225,
+          "reserve_after_rth_wh": 859.34939974,
+          "reserve_margin_wh": 634.34939974,
           "route_item_id": "wp1",
           "route_item_index": 1,
           "rth_distance_m": 496.08964332,
-          "rth_energy_wh": 23.58423109
+          "rth_energy_wh": 23.98393359
         },
         {
           "energy_remaining_before_rth_wh": 882.20080309,
           "is_feasible": true,
           "leg_index": 2,
-          "reserve_after_rth_wh": 857.49600634,
-          "reserve_margin_wh": 632.49600634,
+          "reserve_after_rth_wh": 857.13566735,
+          "reserve_margin_wh": 632.13566735,
           "route_item_id": "loiter",
           "route_item_index": 2,
           "rth_distance_m": 640.45892746,
-          "rth_energy_wh": 24.70479675
+          "rth_energy_wh": 25.06513574
         },
         {
           "energy_remaining_before_rth_wh": 862.20080309,

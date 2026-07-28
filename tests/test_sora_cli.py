@@ -1,8 +1,10 @@
 import json
+import math
 from pathlib import Path
 
 import pytest
 import yaml
+from pyproj import Geod
 from typer.testing import CliRunner
 
 from bvlos_sim.adapters.cli import CliExitCode, app
@@ -13,7 +15,13 @@ from bvlos_sim.estimator import (
 )
 from bvlos_sim.estimator.execution.sora import _conservative_route_max_agl_m
 from bvlos_sim.schemas.mission import MissionAction, RouteItem
-from tests.helpers import make_mission, make_mission_payload, make_vehicle, make_vehicle_payload
+from tests.helpers import (
+    make_fw_vehicle,
+    make_mission,
+    make_mission_payload,
+    make_vehicle,
+    make_vehicle_payload,
+)
 
 _RUNNER = CliRunner()
 
@@ -1166,3 +1174,149 @@ def test_dense_ground_population_does_not_verify_airspace_urbanity(
     payload = json.loads(result.stdout)
     assert payload["result"]["initial_air_risk_class"] == "b"
     assert "operator-declared" in payload["result"]["air_risk_rationale"]
+
+
+# ---------------------------------------------------------------------------
+# Route AGL verification: fixed-wing loiter orbits
+# ---------------------------------------------------------------------------
+
+
+_ORBIT_LAT = 52.002
+_ORBIT_LON = 4.004
+_ORBIT_RADIUS_M = 80.0
+_GORGE_DEPTH_M = -300.0
+
+
+class _GorgeUnderTheOrbitRing:
+    """Flat ground everywhere except a gorge on the due-east arc of the ring.
+
+    The gorge is confined to azimuth 75..105 degrees from the orbit centre so
+    the inbound transit -- which approaches from the south-west and stops at
+    the centre -- never crosses it. Only the ring the aircraft actually flies
+    reaches this ground.
+    """
+
+    provider_id = "gorge_ring"
+
+    def elevation_at(self, lat: float, lon: float) -> float | None:
+        geod = Geod(ellps="WGS84")
+        azimuth_deg, _, distance_m = geod.inv(_ORBIT_LON, _ORBIT_LAT, lon, lat)
+        if (
+            abs(abs(float(distance_m)) - _ORBIT_RADIUS_M) <= 15.0
+            and 75.0 <= float(azimuth_deg) % 360.0 <= 105.0
+        ):
+            return _GORGE_DEPTH_M
+        return 0.0
+
+    def conservative_min_elevation_along_segment(
+        self,
+        start_lat,
+        start_lon,
+        end_lat,
+        end_lon,
+        *,
+        geod,
+        corridor_half_width_m=0.0,
+    ):
+        track_deg, _, distance_m = geod.inv(start_lon, start_lat, end_lon, end_lat)
+        distance_m = abs(float(distance_m))
+        steps = max(1, math.ceil(distance_m / 5.0))
+        minimum = float("inf")
+        for index in range(steps + 1):
+            lon, lat, _ = geod.fwd(
+                start_lon, start_lat, track_deg, distance_m * index / steps
+            )
+            for offset_m in (0.0, corridor_half_width_m, -corridor_half_width_m):
+                if offset_m == 0.0:
+                    probe_lat, probe_lon = lat, lon
+                else:
+                    probe_lon, probe_lat, _ = geod.fwd(
+                        lon, lat, track_deg + 90.0, offset_m
+                    )
+                elevation = self.elevation_at(probe_lat, probe_lon)
+                if elevation is not None:
+                    minimum = min(minimum, elevation)
+        return None if minimum == float("inf") else minimum
+
+
+def _orbiting_loiter_estimate():
+    mission = make_mission()
+    mission.constraints.require_rth_reserve = False
+    loiter = mission.route[2]
+    loiter.lat, loiter.lon = _ORBIT_LAT, _ORBIT_LON
+    mission.route = [loiter]
+    vehicle = make_fw_vehicle()
+    vehicle.performance.turn_radius_m = _ORBIT_RADIUS_M
+    estimate = estimate_mission_distance_time(
+        mission, vehicle, options=EstimationOptions(fidelity="v2")
+    )
+    dwell = next(leg for leg in estimate.legs if leg.phase == LegPhase.LOITER_DWELL)
+    # The defect's precondition: the stored leg is the orbit centre, with no
+    # path to walk and zero displacement between its endpoints.
+    assert dwell.path_coordinates is None
+    assert (dwell.start_lat, dwell.start_lon) == (dwell.end_lat, dwell.end_lon)
+    return estimate, vehicle, dwell
+
+
+def test_route_agl_check_measures_terrain_under_the_flown_loiter_orbit() -> None:
+    """A fixed-wing loiter dwell is stored at the orbit centre, not on the ring.
+
+    Iterating legs and falling back to start/end collapsed the dwell to that
+    centre, so terrain under the ring at turn_radius_m was never queried. With
+    a 300 m gorge under the ring and flat ground elsewhere the check reported
+    132 m AGL against a true 432 m: the operator would file a 1:1 ground-risk
+    buffer 300 m too small over ground the aircraft overflies every lap.
+    """
+
+    estimate, vehicle, dwell = _orbiting_loiter_estimate()
+
+    resolved_agl_m = _conservative_route_max_agl_m(
+        estimate,
+        terrain_provider=_GorgeUnderTheOrbitRing(),
+        corridor_half_width_m=0.0,
+        loiter_orbit_radius_m=vehicle.performance.turn_radius_m,
+    )
+
+    assert resolved_agl_m == pytest.approx(
+        dwell.start_alt_amsl_m - _GORGE_DEPTH_M, abs=1.0
+    )
+
+
+def test_route_agl_check_refuses_an_orbit_it_cannot_reconstruct() -> None:
+    """Without the orbit radius the ring is unknowable, so the check fails closed.
+
+    Reporting the centre's height would be an unproven footprint presented as a
+    validated one, which is the same trade the corridor-coverage check already
+    refuses.
+    """
+
+    estimate, _vehicle, _dwell = _orbiting_loiter_estimate()
+
+    with pytest.raises(ValueError, match="loiter"):
+        _conservative_route_max_agl_m(
+            estimate,
+            terrain_provider=_GorgeUnderTheOrbitRing(),
+            corridor_half_width_m=0.0,
+        )
+
+
+def test_route_agl_check_leaves_a_station_keep_dwell_at_its_hold_point() -> None:
+    """A hover dwell has no ground track to reconstruct and needs no radius.
+
+    It records path_distance_m == 0, so the orbit reconstruction must not fire
+    and a hover-capable mission must not start demanding a turn radius.
+    """
+
+    mission = make_mission()
+    mission.constraints.require_rth_reserve = False
+    mission.route = [mission.route[2]]
+    estimate = estimate_mission_distance_time(mission, make_vehicle())
+    dwell = next(leg for leg in estimate.legs if leg.phase == LegPhase.LOITER_DWELL)
+    assert dwell.path_distance_m == 0.0
+    provider = _RecordingTerrainProvider()
+
+    _conservative_route_max_agl_m(estimate, terrain_provider=provider)
+
+    assert provider.queried
+    for lat, lon in provider.queried:
+        assert abs(lat - dwell.start_lat) < 0.01 or abs(lon - dwell.start_lon) < 0.01

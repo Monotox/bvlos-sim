@@ -670,3 +670,87 @@ def test_state_reserve_percent_is_a_share_of_the_deliverable_capacity() -> None:
             / result.energy.battery_capacity_wh
             * 100.0
         )
+
+
+def test_landing_zone_reserve_percentages_share_one_denominator() -> None:
+    """Both percentages in this object must be of the deliverable capacity.
+
+    ``reserve_after_divert_percent`` goes through
+    ``reserve_percent_of_deliverable`` while ``reserve_threshold_percent`` was
+    ``energy.reserve_threshold_percent``, a percentage of the *nameplate* by
+    design. On a 900 Wh pack at ``usable_capacity_fraction: 0.5`` with a 25 %
+    threshold, 156 of 601 states printed a divert reserve of ~49.9 % above a
+    "25.00" threshold they had just failed on the Wh figures beside it.
+    """
+
+    mission = make_mission()
+    mission.constraints.require_rth_reserve = False
+    mission.constraints.min_landing_reserve_percent = 25.0
+    mission.constraints.min_distance_to_landing_zone_m = 50_000.0
+    mission.route = [
+        RouteItem(
+            id=f"wp{index}",
+            action=MissionAction.WAYPOINT,
+            lat=52.0 + 0.03 * (index % 2),
+            lon=4.0 + 0.06 * (index // 2 + 1),
+            altitude_m=120.0,
+        )
+        for index in range(6)
+    ]
+    vehicle = make_vehicle()
+    vehicle.energy.usable_capacity_fraction = 0.5
+
+    result = try_estimate_mission_distance_time(
+        mission,
+        vehicle,
+        landing_zones=[_point_zone("lz1", lat=52.0, lon=4.0)],
+    )
+
+    landing_zone = result.landing_zone
+    assert landing_zone is not None
+    assert result.energy is not None
+    deliverable_wh = result.energy.deliverable_capacity_wh
+    assert deliverable_wh < result.energy.battery_capacity_wh
+
+    # The threshold percentage is of the same capacity the states divide by.
+    assert landing_zone.reserve_threshold_percent == pytest.approx(
+        landing_zone.reserve_threshold_wh / deliverable_wh * 100.0
+    )
+    assert landing_zone.reserve_threshold_percent != pytest.approx(
+        result.energy.reserve_threshold_percent
+    )
+
+    failing = [state for state in landing_zone.states if not state.reserve_ok]
+    assert failing, "the fixture must exercise at least one failing state"
+    for state in landing_zone.states:
+        if state.reserve_after_divert_percent is None:
+            continue
+        assert state.reserve_after_divert_percent == pytest.approx(
+            state.reserve_after_divert_wh / deliverable_wh * 100.0
+        )
+        # No state may print a percentage above a threshold it just failed.
+        assert state.reserve_ok is (
+            state.reserve_after_divert_percent
+            >= landing_zone.reserve_threshold_percent - 1e-9
+        )
+
+
+def test_landing_zone_threshold_percent_is_unchanged_without_derating() -> None:
+    """Without derating the two denominators coincide, so nothing moves."""
+
+    mission = make_mission()
+    mission.constraints.require_rth_reserve = False
+    mission.constraints.min_landing_reserve_percent = 25.0
+
+    result = try_estimate_mission_distance_time(
+        mission,
+        make_vehicle(),
+        landing_zones=[_point_zone("lz1", lat=52.0, lon=4.0)],
+    )
+
+    assert result.landing_zone is not None
+    assert result.energy is not None
+    assert result.energy.battery_capacity_wh == result.energy.deliverable_capacity_wh
+    assert result.landing_zone.reserve_threshold_percent == pytest.approx(
+        result.energy.reserve_threshold_percent
+    )

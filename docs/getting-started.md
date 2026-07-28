@@ -120,14 +120,14 @@ uv run bvlos-sim size-battery \
 ## Battery Sizing: alpine_infeasible_001
 
 Mission energy required:   86.8 Wh
-Reserve threshold (25 %):  38.4 Wh (of battery capacity)
+Reserve threshold (25 %):  38.5 Wh (of battery capacity)
 
-Minimum feasible capacity: 153.5 Wh
+Minimum feasible capacity: 153.9 Wh
 Maximum feasible capacity: 900.0 Wh
 
 Search resolution: 1.0 Wh
 ...
-Recommendation: target 168.9 Wh (10 % margin); do not exceed the verified 900.0 Wh upper bound.
+Recommendation: target 169.3 Wh (10 % margin); do not exceed the verified 900.0 Wh upper bound.
 
 Status: SIZED
 ```
