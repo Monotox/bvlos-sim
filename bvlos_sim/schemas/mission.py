@@ -239,6 +239,18 @@ class MissionEstimation(BaseModel):
             "sorted; the estimator picks the highest layer not exceeding the query altitude."
         ),
     )
+    isa_temperature_offset_c: FiniteFloat = Field(
+        default=0.0,
+        ge=-60.0,
+        le=60.0,
+        description=(
+            "Deviation of forecast air temperature from the ISA standard "
+            "atmosphere, in kelvin, applied when scaling phase power for air "
+            "density. Defaults to 0 (standard day). A warm day is less dense "
+            "and costs more power: ISA+25 at sea level raises cruise energy by "
+            "about 8% against a standard-day estimate."
+        ),
+    )
     min_groundspeed_mps: FiniteFloat | None = Field(
         default=None,
         description="Optional mission-level minimum operational groundspeed in m/s.",

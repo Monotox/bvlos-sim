@@ -18,7 +18,13 @@ from bvlos_sim.estimator.core.enums import WarningCode
 from bvlos_sim.estimator.core.landing_zone import LandingZone
 from bvlos_sim.estimator.core.results import EnergyEstimate
 from bvlos_sim.estimator.core.scenario import DivertRouteEstimate
-from bvlos_sim.estimator.execution.energy import adjusted_cruise_power_for_vehicle
+from bvlos_sim.estimator.execution.context_builder import derive_capabilities
+from bvlos_sim.estimator.execution.energy import (
+    adjusted_cruise_power_for_vehicle,
+    descent_power_fallback_w,
+    mission_isa_temperature_offset_c,
+    reserve_percent_of_deliverable,
+)
 from bvlos_sim.estimator.execution.spatial import polygon_set_to_geometry_list
 from bvlos_sim.estimator.math.dubins import dubins_path_to_point_m
 from bvlos_sim.estimator.math.wind_triangle import WindTriangleSolution, solve_wind_triangle
@@ -172,6 +178,7 @@ def compute_divert_estimate(
     divert_power_w = adjusted_cruise_power_for_vehicle(
         vehicle,
         altitude_amsl_m=action_altitude_amsl_m,
+        isa_temperature_offset_c=mission_isa_temperature_offset_c(mission),
     )
     divert_energy_wh = divert_power_w * time_s / SECONDS_PER_HOUR
     descent_energy_wh = _terminal_descent_energy_wh(
@@ -192,7 +199,10 @@ def compute_divert_estimate(
     divert_energy_wh += descent_energy_wh
     energy_remaining_wh = _energy_remaining_at_index(energy, action_at_timeline_index)
     reserve_after_wh = energy_remaining_wh - divert_energy_wh
-    reserve_after_percent = reserve_after_wh / energy.battery_capacity_wh * 100.0
+    reserve_after_percent = reserve_percent_of_deliverable(
+        reserve_after_wh,
+        deliverable_capacity_wh=energy.deliverable_capacity_wh,
+    )
     is_feasible = reserve_after_wh >= energy.reserve_threshold_wh
     warnings = [] if wind_corrected else [WarningCode.DIVERT_ENERGY_TAS_ONLY]
 
@@ -500,7 +510,9 @@ def _terminal_descent_energy_wh(
     rate_mps = vehicle.performance.descent_rate_mps
     if rate_mps is None or not math.isfinite(rate_mps) or rate_mps <= 0.0:
         return None
-    power_w = vehicle.energy.descent_power_w or vehicle.energy.cruise_power_w
+    power_w = descent_power_fallback_w(
+        vehicle.energy, hover_capable=derive_capabilities(vehicle).hover
+    )
     if power_w is None or not math.isfinite(power_w) or power_w <= 0.0:
         return None
     return power_w * (drop_m / rate_mps) / SECONDS_PER_HOUR
@@ -541,8 +553,11 @@ def _no_estimate(
         energy_remaining_at_action_wh=energy_remaining,
         reserve_after_divert_wh=energy_remaining,
         reserve_after_divert_percent=(
-            energy_remaining / energy.battery_capacity_wh * 100.0
-            if energy is not None and energy.battery_capacity_wh > 0
+            reserve_percent_of_deliverable(
+                energy_remaining,
+                deliverable_capacity_wh=energy.deliverable_capacity_wh,
+            )
+            if energy is not None
             else 0.0
         ),
         reserve_threshold_wh=reserve_threshold,

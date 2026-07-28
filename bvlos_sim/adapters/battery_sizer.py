@@ -205,9 +205,12 @@ def render_battery_sizing_markdown(
             [
                 f"Current capacity:   {_wh(result.current_capacity_wh)}",
                 (
+                    # reserve_at_landing_percent is a share of the capacity the
+                    # pack actually delivers, not of nameplate: for a derated
+                    # pack the two differ and "of capacity" named the wrong one.
                     "Reserve at landing: "
                     f"{_wh(result.current_reserve_wh)} "
-                    f"({_pct(result.current_reserve_pct)} of capacity)"
+                    f"({_pct(result.current_reserve_pct)} of deliverable capacity)"
                 ),
                 f"Minimum feasible:   {_wh(result.minimum_capacity_wh)}",
                 (f"Maximum feasible:   {_wh(result.maximum_feasible_capacity_wh)}"),

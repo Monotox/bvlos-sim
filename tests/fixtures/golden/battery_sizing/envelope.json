@@ -22,34 +22,34 @@
   },
   "result": {
     "current_capacity_wh": 900.0,
-    "current_reserve_pct": 94.95619988,
-    "current_reserve_wh": 854.60579894,
+    "current_reserve_pct": 93.56731099,
+    "current_reserve_wh": 842.10579894,
     "is_current_feasible": true,
     "maximum_capacity_at_mtow_wh": 900.0,
     "maximum_feasible_capacity_wh": 900.0,
-    "minimum_capacity_wh": 37.1014502,
-    "mission_energy_wh": 27.77812583,
+    "minimum_capacity_wh": 46.80258357,
+    "mission_energy_wh": 33.07147539,
     "recommendations": [
       {
         "margin_percent": 10,
-        "recommended_capacity_wh": 40.81159522,
-        "requested_capacity_wh": 40.81159522,
+        "recommended_capacity_wh": 51.48284193,
+        "requested_capacity_wh": 51.48284193,
         "unavailable_reason": null
       },
       {
         "margin_percent": 20,
-        "recommended_capacity_wh": 44.52174024,
-        "requested_capacity_wh": 44.52174024,
+        "recommended_capacity_wh": 56.16310029,
+        "requested_capacity_wh": 56.16310029,
         "unavailable_reason": null
       },
       {
         "margin_percent": 30,
-        "recommended_capacity_wh": 48.23188526,
-        "requested_capacity_wh": 48.23188526,
+        "recommended_capacity_wh": 60.84335864,
+        "requested_capacity_wh": 60.84335864,
         "unavailable_reason": null
       }
     ],
-    "reserve_threshold_wh": 9.27536255,
+    "reserve_threshold_wh": 11.70064589,
     "search_tolerance_wh": 1.0
   },
   "schema_version": "battery-sizing-report.v2",

@@ -19,7 +19,11 @@ from bvlos_sim.estimator.core.results import (
     LandingZoneStateReachability,
     LegEstimate,
 )
-from bvlos_sim.estimator.execution.energy import EmergencyPathEstimate, estimate_emergency_path
+from bvlos_sim.estimator.execution.energy import (
+    EmergencyPathEstimate,
+    estimate_emergency_path,
+    reserve_percent_of_deliverable,
+)
 from bvlos_sim.estimator.execution.runtime import EstimationContext
 from bvlos_sim.estimator.execution.spatial import polygon_set_to_geometry_list
 from bvlos_sim.estimator.execution.spatial_sampling import (
@@ -316,6 +320,7 @@ def _route_reachability_states(
         context.route_legs,
         geod=context.geod,
         max_segment_length_m=context.resolved_options.max_segment_length_m,
+        loiter_orbit_radius_m=context.vehicle.performance.turn_radius_m,
     )
     energy_by_leg = {leg.leg_index: leg for leg in energy.legs}
     states: list[RouteReachabilityState] = []
@@ -501,8 +506,9 @@ def _evaluate_state(
     )
     divert_energy_wh = selected.emergency.total_energy_wh
     reserve_after_divert_wh = energy_remaining_wh - divert_energy_wh
-    reserve_after_divert_percent = (
-        reserve_after_divert_wh / energy.battery_capacity_wh * 100.0
+    reserve_after_divert_percent = reserve_percent_of_deliverable(
+        reserve_after_divert_wh,
+        deliverable_capacity_wh=energy.deliverable_capacity_wh,
     )
     reserve_ok = reserve_after_divert_wh >= energy.reserve_threshold_wh
     return _state_record(

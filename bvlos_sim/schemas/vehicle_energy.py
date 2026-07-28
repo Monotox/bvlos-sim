@@ -5,23 +5,6 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from bvlos_sim.schemas.numeric import FiniteFloat
 
 
-class UsableCapacityPoint(BaseModel):
-    """Battery usable-capacity fraction at a state of charge."""
-
-    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
-
-    soc: FiniteFloat = Field(
-        ge=0.0,
-        le=1.0,
-        description="State of charge fraction, from 0.0 to 1.0.",
-    )
-    usable_fraction: FiniteFloat = Field(
-        ge=0.0,
-        le=1.0,
-        description="Usable capacity fraction available at this state of charge.",
-    )
-
-
 class EnergyModel(BaseModel):
     """Deterministic phase-power energy model used by estimator feasibility."""
 
@@ -97,31 +80,38 @@ class EnergyModel(BaseModel):
             "separately; the conservative default keeps existing results."
         ),
     )
-    usable_capacity_curve: list[UsableCapacityPoint] | None = Field(
-        default=None,
-        min_length=1,
-        description="Optional state-of-charge to usable-capacity curve.",
+    usable_capacity_fraction: FiniteFloat = Field(
+        default=1.0,
+        gt=0.0,
+        le=1.0,
+        description=(
+            "Fraction of nameplate capacity the pack can actually deliver, "
+            "covering voltage sag and Peukert-style losses. Applied to the "
+            "mission budget, the reserve threshold, and the RTH and divert "
+            "budgets alike. Defaults to 1.0 (no derating)."
+        ),
     )
 
-    @model_validator(mode="after")
-    def validate_usable_capacity_curve(self) -> "EnergyModel":
-        if self.usable_capacity_curve is None:
-            return self
+    @model_validator(mode="before")
+    @classmethod
+    def reject_the_replaced_capacity_curve(cls, data: object) -> object:
+        """Name the replacement rather than emitting "extra inputs not permitted".
 
-        previous_soc = -1.0
-        previous_fraction = -1.0
-        for point in self.usable_capacity_curve:
-            if point.soc <= previous_soc:
-                raise ValueError(
-                    "usable_capacity_curve points must be strictly increasing by soc"
-                )
-            if point.usable_fraction < previous_fraction:
-                raise ValueError(
-                    "usable_capacity_curve usable_fraction must be non-decreasing"
-                )
-            previous_soc = point.soc
-            previous_fraction = point.usable_fraction
-        return self
+        `usable_capacity_curve` was a piecewise-linear interpolator that the
+        estimator only ever evaluated at soc=1.0, and the schema required the
+        fraction to be non-decreasing in soc, so soc=1.0 was by construction the
+        curve's maximum. Every physically natural sag curve was therefore an
+        exact no-op: an operator who declared derating got the un-derated
+        answer. See docs/tickets/110.
+        """
+        if isinstance(data, dict) and "usable_capacity_curve" in data:
+            raise ValueError(
+                "usable_capacity_curve was removed in vehicle.v6 because the "
+                "estimator only ever read its value at soc=1.0, so a sag curve "
+                "changed nothing. Use usable_capacity_fraction: <float> with "
+                "the lowest usable fraction the pack is trusted to deliver."
+            )
+        return data
 
 
 class FailsafeProfile(BaseModel):
@@ -170,5 +160,4 @@ class FailsafeProfile(BaseModel):
 __all__ = [
     "EnergyModel",
     "FailsafeProfile",
-    "UsableCapacityPoint",
 ]

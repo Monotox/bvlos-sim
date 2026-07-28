@@ -485,8 +485,17 @@ def test_collinear_waypoints_produce_no_turn_arc() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_fw_circular_loiter_energy_equals_cruise_power_times_time() -> None:
-    """FW loiter dwell energy = cruise_power_w × loiter_time_s / 3600."""
+def test_fw_circular_loiter_energy_is_cruise_power_times_time_and_load_factor() -> None:
+    """A fixed-wing orbit is a banked turn, not level cruise.
+
+    This used to assert flat ``cruise_power_w × loiter_time_s / 3600``, which
+    charged an aircraft holding a sustained bank exactly what it costs to fly
+    straight. A coordinated turn of radius R at TAS V needs load factor
+    ``n = sec(atan(V**2 / (g*R)))``, and induced power grows with the square of
+    the lift, so the leg is billed at ``n**2`` times cruise — an upper bound,
+    because one calibrated cruise number cannot separate parasite from induced
+    power.
+    """
     from bvlos_sim.estimator import EnergyPowerSource, try_estimate_mission_distance_time
 
     loiter_time_s = 90.0
@@ -505,5 +514,11 @@ def test_fw_circular_loiter_energy_equals_cruise_power_times_time() -> None:
         e for e in result.energy.legs if e.phase == LegPhase.LOITER_DWELL
     )
     assert dwell_energy.power_source == EnergyPowerSource.CRUISE_POWER
-    expected_wh = vehicle.energy.cruise_power_w * loiter_time_s / 3600.0
+    tas_mps = mission.defaults.cruise_speed_mps or vehicle.performance.cruise_speed_mps
+    turn_radius_m = vehicle.performance.turn_radius_m
+    load_factor_squared = 1.0 + (tas_mps**2 / (9.80665 * turn_radius_m)) ** 2
+    level_wh = vehicle.energy.cruise_power_w * loiter_time_s / 3600.0
+    expected_wh = level_wh * load_factor_squared
+
     assert math.isclose(dwell_energy.energy_wh, expected_wh, rel_tol=1e-9)
+    assert dwell_energy.energy_wh > level_wh

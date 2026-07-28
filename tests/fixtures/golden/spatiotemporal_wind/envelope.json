@@ -14,7 +14,7 @@
     "Static landing-zone reachability uses geodesic-aware Dubins distance when entry heading and vehicle turn radius are known, otherwise straight-line geodesic distance; divert energy integrates the active wind provider through a per-segment wind-triangle ground speed and adds the terminal vertical energy to the landing-surface altitude.",
     "Landing-zone v1 excludes terrain, obstacles, dynamic availability, suitability scoring, and comms dependency.",
     "Minimum terrain clearance is evaluated on airborne legs only; vertical-takeoff and landing-transit legs touch the landing surface by definition and are exempt. Obstacle clearance is still evaluated on every leg, including those two.",
-    "Energy feasibility is only as good as the vehicle's power coefficients. A vehicle declaring calibration_status placeholder_values, or declaring nothing, raises ENERGY_MODEL_UNCALIBRATED, which blocks the operational GO until the operator supplies a calibration profile or acknowledges the code.",
+    "Energy feasibility is only as good as the vehicle's power coefficients. placeholder_values, an omitted status, or a serialized log_calibrated claim without a matching runtime proof raises ENERGY_MODEL_UNCALIBRATED; manufacturer_derived raises the separate waivable ENERGY_MODEL_CALIBRATION_SELF_DECLARED attestation. Operational log_calibrated credit exists only when supplied normalized trace documents reproduce the profile's dataset id, source trace ids, and deterministic fitted parameter digest. The runtime proof is never serialized into a vehicle file; provenance.calibration_lineage records the trace document hashes and reproduced parameter digest. These hashes establish reproducibility and integrity, not that the logged flight actually occurred.",
     "Dynamic landing-zone availability is a scenario-only feature; availability changes are resolved deterministically against the scenario timeline and do not affect the estimate CLI.",
     "Divert route estimates use geodesic-aware Dubins path distance (bank-angle-constrained arc + straight sampled to target geometry boundary points) when entry heading and vehicle turn radius are known; otherwise straight-line geodesic distance. When a wind provider is configured, a wind-triangle correction is applied to the divert ground speed; without a wind provider, TAS is used and a DIVERT_ENERGY_TAS_ONLY warning is emitted.",
     "Monte Carlo uncertainty sampling uses a seeded pseudo-random number generator; results are reproducible for a given seed, sample count, and uncertainty parameters. Wind sampling overrides any mission wind provider with a ConstantWindProvider per sample."
@@ -43,20 +43,30 @@
       "kind": null,
       "leg_index": null,
       "level": "warning",
-      "message": "vehicle.calibration_status is not declared, so every energy figure below rests on unvalidated coefficients. Fit a calibration profile from a real flight trace (bvlos-sim calibrate) and pass it with --calibration, or set calibration_status to manufacturer_derived once the values come from published data.",
+      "message": "vehicle.calibration_status is not declared, so every energy figure below rests on unvalidated coefficients. Fit a calibration profile from a real flight trace (bvlos-sim calibrate), then pass the profile with --calibration and its traces with --calibration-traces, or set calibration_status to manufacturer_derived once the values come from published data.",
+      "route_item_id": null,
+      "route_item_index": null
+    },
+    {
+      "code": "HOVER_POWER_USED_AS_DESCENT_POWER",
+      "context": {},
+      "kind": null,
+      "leg_index": null,
+      "level": "warning",
+      "message": "vehicle.energy.descent_power_w is missing, so powered descent is billed at hover power. The substitution is conservative but unmeasured; declare descent_power_w to budget the descent against the aircraft's real draw.",
       "route_item_id": null,
       "route_item_index": null
     }
   ],
   "input_schema_versions": {
-    "calibration": "calibration-profile.v1",
+    "calibration": "calibration-profile.v2",
     "geofences": "geofence-geojson.v1",
     "landing_zones": "landing-zone-geojson.v1",
     "mission": "mission.v7",
     "obstacles": "obstacle-geojson.v1",
     "population": "population-grid.v2",
     "terrain": "terrain-grid.v1",
-    "vehicle": "vehicle.v5",
+    "vehicle": "vehicle.v6",
     "wind_grid": "wind-grid.v1"
   },
   "operational_readiness": {
@@ -75,10 +85,12 @@
     "verdict": "no_go",
     "warning_codes": [
       "LOITER_ASSUMED_ZERO_GROUND_DISTANCE",
-      "ENERGY_MODEL_UNCALIBRATED"
+      "ENERGY_MODEL_UNCALIBRATED",
+      "HOVER_POWER_USED_AS_DESCENT_POWER"
     ]
   },
   "provenance": {
+    "calibration_lineage": null,
     "estimator_api": "estimator.try_estimate_mission_distance_time",
     "inputs": {
       "mission": {
@@ -141,18 +153,18 @@
           "time_s": 60.0
         },
         {
-          "energy_wh": 7.5,
+          "energy_wh": 20.0,
           "leg_index": 4,
           "phase": "rtl_transit",
-          "power_source": "vehicle.energy.cruise_power_w",
-          "power_w": 450.0,
+          "power_source": "vehicle.energy.hover_power_w",
+          "power_w": 1200.0,
           "route_item_id": "rtl",
           "route_item_index": 3,
           "time_s": 60.0
         }
       ],
-      "reserve_at_landing_percent": 94.9667559,
-      "reserve_at_landing_wh": 854.70080309,
+      "reserve_at_landing_percent": 93.57786701,
+      "reserve_at_landing_wh": 842.20080309,
       "reserve_threshold_percent": 25.0,
       "reserve_threshold_wh": 225.0,
       "rth_reserve_timeline": [
@@ -160,59 +172,59 @@
           "energy_remaining_before_rth_wh": 888.88888889,
           "is_feasible": true,
           "leg_index": 0,
-          "reserve_after_rth_wh": 883.88888889,
-          "reserve_margin_wh": 658.88888889,
+          "reserve_after_rth_wh": 875.55555556,
+          "reserve_margin_wh": 650.55555556,
           "route_item_id": "takeoff",
           "route_item_index": 0,
           "rth_distance_m": 0.0,
-          "rth_energy_wh": 5.0
+          "rth_energy_wh": 13.33333333
         },
         {
           "energy_remaining_before_rth_wh": 883.33333333,
           "is_feasible": true,
           "leg_index": 1,
-          "reserve_after_rth_wh": 872.24910225,
-          "reserve_margin_wh": 647.24910225,
+          "reserve_after_rth_wh": 859.74910225,
+          "reserve_margin_wh": 634.74910225,
           "route_item_id": "wp1",
           "route_item_index": 1,
           "rth_distance_m": 496.08964332,
-          "rth_energy_wh": 11.08423109
+          "rth_energy_wh": 23.58423109
         },
         {
           "energy_remaining_before_rth_wh": 882.20080309,
           "is_feasible": true,
           "leg_index": 2,
-          "reserve_after_rth_wh": 869.99600634,
-          "reserve_margin_wh": 644.99600634,
+          "reserve_after_rth_wh": 857.49600634,
+          "reserve_margin_wh": 632.49600634,
           "route_item_id": "loiter",
           "route_item_index": 2,
           "rth_distance_m": 640.45892746,
-          "rth_energy_wh": 12.20479675
+          "rth_energy_wh": 24.70479675
         },
         {
           "energy_remaining_before_rth_wh": 862.20080309,
           "is_feasible": true,
           "leg_index": 3,
-          "reserve_after_rth_wh": 852.00649727,
-          "reserve_margin_wh": 627.00649727,
+          "reserve_after_rth_wh": 839.50649727,
+          "reserve_margin_wh": 614.50649727,
           "route_item_id": "loiter",
           "route_item_index": 2,
           "rth_distance_m": 353.53227242,
-          "rth_energy_wh": 10.19430582
+          "rth_energy_wh": 22.69430582
         },
         {
-          "energy_remaining_before_rth_wh": 854.70080309,
+          "energy_remaining_before_rth_wh": 842.20080309,
           "is_feasible": true,
           "leg_index": 4,
-          "reserve_after_rth_wh": 854.70080309,
-          "reserve_margin_wh": 629.70080309,
+          "reserve_after_rth_wh": 842.20080309,
+          "reserve_margin_wh": 617.20080309,
           "route_item_id": "rtl",
           "route_item_index": 3,
           "rth_distance_m": 0.0,
           "rth_energy_wh": 0.0
         }
       ],
-      "total_energy_wh": 45.29919691,
+      "total_energy_wh": 57.79919691,
       "usable_energy_wh": 675.0
     },
     "failure": null,
@@ -401,7 +413,14 @@
       {
         "code": "ENERGY_MODEL_UNCALIBRATED",
         "leg_index": null,
-        "message": "vehicle.calibration_status is not declared, so every energy figure below rests on unvalidated coefficients. Fit a calibration profile from a real flight trace (bvlos-sim calibrate) and pass it with --calibration, or set calibration_status to manufacturer_derived once the values come from published data.",
+        "message": "vehicle.calibration_status is not declared, so every energy figure below rests on unvalidated coefficients. Fit a calibration profile from a real flight trace (bvlos-sim calibrate), then pass the profile with --calibration and its traces with --calibration-traces, or set calibration_status to manufacturer_derived once the values come from published data.",
+        "route_item_id": null,
+        "route_item_index": null
+      },
+      {
+        "code": "HOVER_POWER_USED_AS_DESCENT_POWER",
+        "leg_index": null,
+        "message": "vehicle.energy.descent_power_w is missing, so powered descent is billed at hover power. The substitution is conservative but unmeasured; declare descent_power_w to budget the descent against the aircraft's real draw.",
         "route_item_id": null,
         "route_item_index": null
       }

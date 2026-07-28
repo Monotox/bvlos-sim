@@ -72,18 +72,18 @@
             "time_s": 60.0
           },
           {
-            "energy_wh": 7.5,
+            "energy_wh": 20.0,
             "leg_index": 4,
             "phase": "rtl_transit",
-            "power_source": "vehicle.energy.cruise_power_w",
-            "power_w": 450.0,
+            "power_source": "vehicle.energy.hover_power_w",
+            "power_w": 1200.0,
             "route_item_id": "rtl",
             "route_item_index": 3,
             "time_s": 60.0
           }
         ],
-        "reserve_at_landing_percent": 94.95619988,
-        "reserve_at_landing_wh": 854.60579894,
+        "reserve_at_landing_percent": 93.56731099,
+        "reserve_at_landing_wh": 842.10579894,
         "reserve_threshold_percent": 25.0,
         "reserve_threshold_wh": 225.0,
         "rth_reserve_timeline": [
@@ -91,59 +91,59 @@
             "energy_remaining_before_rth_wh": 888.88888889,
             "is_feasible": true,
             "leg_index": 0,
-            "reserve_after_rth_wh": 883.88888889,
-            "reserve_margin_wh": 658.88888889,
+            "reserve_after_rth_wh": 875.55555556,
+            "reserve_margin_wh": 650.55555556,
             "route_item_id": "takeoff",
             "route_item_index": 0,
             "rth_distance_m": 0.0,
-            "rth_energy_wh": 5.0
+            "rth_energy_wh": 13.33333333
           },
           {
             "energy_remaining_before_rth_wh": 883.33333333,
             "is_feasible": true,
             "leg_index": 1,
-            "reserve_after_rth_wh": 872.38826637,
-            "reserve_margin_wh": 647.38826637,
+            "reserve_after_rth_wh": 859.88826637,
+            "reserve_margin_wh": 634.88826637,
             "route_item_id": "wp1",
             "route_item_index": 1,
             "rth_distance_m": 496.08964332,
-            "rth_energy_wh": 10.94506697
+            "rth_energy_wh": 23.44506697
           },
           {
             "energy_remaining_before_rth_wh": 882.10579894,
             "is_feasible": true,
             "leg_index": 2,
-            "reserve_after_rth_wh": 870.1581675,
-            "reserve_margin_wh": 645.1581675,
+            "reserve_after_rth_wh": 857.6581675,
+            "reserve_margin_wh": 632.6581675,
             "route_item_id": "loiter",
             "route_item_index": 2,
             "rth_distance_m": 640.45892746,
-            "rth_energy_wh": 11.94763144
+            "rth_energy_wh": 24.44763144
           },
           {
             "energy_remaining_before_rth_wh": 862.10579894,
             "is_feasible": true,
             "leg_index": 3,
-            "reserve_after_rth_wh": 852.15071371,
-            "reserve_margin_wh": 627.15071371,
+            "reserve_after_rth_wh": 839.65071371,
+            "reserve_margin_wh": 614.65071371,
             "route_item_id": "loiter",
             "route_item_index": 2,
             "rth_distance_m": 353.53227242,
-            "rth_energy_wh": 9.95508523
+            "rth_energy_wh": 22.45508523
           },
           {
-            "energy_remaining_before_rth_wh": 854.60579894,
+            "energy_remaining_before_rth_wh": 842.10579894,
             "is_feasible": true,
             "leg_index": 4,
-            "reserve_after_rth_wh": 854.60579894,
-            "reserve_margin_wh": 629.60579894,
+            "reserve_after_rth_wh": 842.10579894,
+            "reserve_margin_wh": 617.10579894,
             "route_item_id": "rtl",
             "route_item_index": 3,
             "rth_distance_m": 0.0,
             "rth_energy_wh": 0.0
           }
         ],
-        "total_energy_wh": 45.39420106,
+        "total_energy_wh": 57.89420106,
         "usable_energy_wh": 675.0
       },
       "failure": null,
@@ -332,7 +332,14 @@
         {
           "code": "ENERGY_MODEL_UNCALIBRATED",
           "leg_index": null,
-          "message": "vehicle.calibration_status is not declared, so every energy figure below rests on unvalidated coefficients. Fit a calibration profile from a real flight trace (bvlos-sim calibrate) and pass it with --calibration, or set calibration_status to manufacturer_derived once the values come from published data.",
+          "message": "vehicle.calibration_status is not declared, so every energy figure below rests on unvalidated coefficients. Fit a calibration profile from a real flight trace (bvlos-sim calibrate), then pass the profile with --calibration and its traces with --calibration-traces, or set calibration_status to manufacturer_derived once the values come from published data.",
+          "route_item_id": null,
+          "route_item_index": null
+        },
+        {
+          "code": "HOVER_POWER_USED_AS_DESCENT_POWER",
+          "leg_index": null,
+          "message": "vehicle.energy.descent_power_w is missing, so powered descent is billed at hover power. The substitution is conservative but unmeasured; declare descent_power_w to budget the descent against the aircraft's real draw.",
           "route_item_id": null,
           "route_item_index": null
         }
@@ -350,13 +357,13 @@
     "requested_sample_count": 5,
     "reserve_at_mission_end_wh": {
       "count": 5,
-      "max": 868.77008598,
-      "mean": 851.6882765,
-      "min": 830.82353363,
-      "p5": 833.10417129,
-      "p50": 850.87845628,
-      "p95": 868.16458571,
-      "std": 15.92816775
+      "max": 856.42167895,
+      "mean": 839.40786597,
+      "min": 818.72496109,
+      "p5": 820.97806818,
+      "p50": 838.71422139,
+      "p95": 855.77493753,
+      "std": 15.78220274
     },
     "sample_count": 5,
     "seed": 1,
@@ -743,12 +750,12 @@
         "energy_remaining_wh": {
           "count": 5,
           "max": 876.61132951,
-          "mean": 859.35704851,
-          "min": 838.54592791,
-          "p5": 840.79530676,
-          "p50": 858.66572588,
-          "p95": 875.92295103,
-          "std": 15.91812947
+          "mean": 859.21860457,
+          "min": 838.27179442,
+          "p5": 840.51369037,
+          "p50": 858.59044149,
+          "p95": 875.91670026,
+          "std": 16.04868062
         },
         "route_position_centroid_lat_deg": 52.00197728,
         "route_position_centroid_lon_deg": 4.00395456
@@ -759,13 +766,13 @@
         "elapsed_time_s": 115.0,
         "energy_remaining_wh": {
           "count": 5,
-          "max": 875.85660265,
-          "mean": 858.69033057,
-          "min": 837.88747562,
-          "p5": 840.13914869,
-          "p50": 858.01274545,
-          "p95": 875.19507975,
-          "std": 15.89857277
+          "max": 874.94466285,
+          "mean": 857.55193791,
+          "min": 836.60512775,
+          "p5": 838.84702371,
+          "p50": 856.92377482,
+          "p95": 874.25003359,
+          "std": 16.04868062
         },
         "route_position_centroid_lat_deg": 52.00181441,
         "route_position_centroid_lon_deg": 4.0036288
@@ -776,13 +783,13 @@
         "elapsed_time_s": 120.0,
         "energy_remaining_wh": {
           "count": 5,
-          "max": 875.2189699,
-          "mean": 858.04703145,
-          "min": 837.22902333,
-          "p5": 839.48299062,
-          "p50": 857.35976503,
-          "p95": 874.56088376,
-          "std": 15.91069694
+          "max": 873.27799618,
+          "mean": 855.88527124,
+          "min": 834.93846108,
+          "p5": 837.18035704,
+          "p50": 855.25710816,
+          "p95": 872.58336693,
+          "std": 16.04868062
         },
         "route_position_centroid_lat_deg": 52.00164775,
         "route_position_centroid_lon_deg": 4.00329546
@@ -793,13 +800,13 @@
         "elapsed_time_s": 125.0,
         "energy_remaining_wh": {
           "count": 5,
-          "max": 874.58133715,
-          "mean": 857.40373232,
-          "min": 836.57057104,
-          "p5": 838.82683254,
-          "p50": 856.7067846,
-          "p95": 873.92668778,
-          "std": 15.92282586
+          "max": 871.61132951,
+          "mean": 854.21860457,
+          "min": 833.27179442,
+          "p5": 835.51369037,
+          "p50": 853.59044149,
+          "p95": 870.91670026,
+          "std": 16.04868062
         },
         "route_position_centroid_lat_deg": 52.00148109,
         "route_position_centroid_lon_deg": 4.00296211
@@ -810,13 +817,13 @@
         "elapsed_time_s": 130.0,
         "energy_remaining_wh": {
           "count": 5,
-          "max": 873.9437044,
-          "mean": 856.7604332,
-          "min": 835.91211876,
-          "p5": 838.17067447,
-          "p50": 856.05380418,
-          "p95": 873.29249179,
-          "std": 15.93495954
+          "max": 869.94466285,
+          "mean": 852.55193791,
+          "min": 831.60512775,
+          "p5": 833.84702371,
+          "p50": 851.92377482,
+          "p95": 869.25003359,
+          "std": 16.04868062
         },
         "route_position_centroid_lat_deg": 52.00131442,
         "route_position_centroid_lon_deg": 4.00262877
@@ -827,13 +834,13 @@
         "elapsed_time_s": 135.0,
         "energy_remaining_wh": {
           "count": 5,
-          "max": 873.30607166,
-          "mean": 856.11713408,
-          "min": 835.25366647,
-          "p5": 837.51451639,
-          "p50": 855.40082375,
-          "p95": 872.65829581,
-          "std": 15.94709795
+          "max": 868.27799618,
+          "mean": 850.88527124,
+          "min": 829.93846108,
+          "p5": 832.18035704,
+          "p50": 850.25710816,
+          "p95": 867.58336693,
+          "std": 16.04868062
         },
         "route_position_centroid_lat_deg": 52.00114776,
         "route_position_centroid_lon_deg": 4.00229544
@@ -844,13 +851,13 @@
         "elapsed_time_s": 140.0,
         "energy_remaining_wh": {
           "count": 5,
-          "max": 872.66843891,
-          "mean": 855.47383496,
-          "min": 834.59521418,
-          "p5": 836.85835832,
-          "p50": 854.74784333,
-          "p95": 872.02409982,
-          "std": 15.95924109
+          "max": 866.61132951,
+          "mean": 849.21860457,
+          "min": 828.27179442,
+          "p5": 830.51369037,
+          "p50": 848.59044149,
+          "p95": 865.91670026,
+          "std": 16.04868062
         },
         "route_position_centroid_lat_deg": 52.00098109,
         "route_position_centroid_lon_deg": 4.0019621
@@ -861,13 +868,13 @@
         "elapsed_time_s": 145.0,
         "energy_remaining_wh": {
           "count": 5,
-          "max": 872.03080616,
-          "mean": 854.83053583,
-          "min": 833.93676189,
-          "p5": 836.20220024,
-          "p50": 854.0948629,
-          "p95": 871.38990384,
-          "std": 15.97138895
+          "max": 864.94466285,
+          "mean": 847.55193791,
+          "min": 826.60512775,
+          "p5": 828.84702371,
+          "p50": 846.92377482,
+          "p95": 864.25003359,
+          "std": 16.04868062
         },
         "route_position_centroid_lat_deg": 52.00081442,
         "route_position_centroid_lon_deg": 4.00162877
@@ -878,13 +885,13 @@
         "elapsed_time_s": 150.0,
         "energy_remaining_wh": {
           "count": 5,
-          "max": 871.39317341,
-          "mean": 854.18723671,
-          "min": 833.2783096,
-          "p5": 835.54604217,
-          "p50": 853.44188248,
-          "p95": 870.75570785,
-          "std": 15.98354152
+          "max": 863.27799618,
+          "mean": 845.88527124,
+          "min": 824.93846108,
+          "p5": 827.18035704,
+          "p50": 845.25710816,
+          "p95": 862.58336693,
+          "std": 16.04868062
         },
         "route_position_centroid_lat_deg": 52.00064776,
         "route_position_centroid_lon_deg": 4.00129544
@@ -895,13 +902,13 @@
         "elapsed_time_s": 155.0,
         "energy_remaining_wh": {
           "count": 5,
-          "max": 870.75554067,
-          "mean": 853.54393759,
-          "min": 832.61985732,
-          "p5": 834.8898841,
-          "p50": 852.78890205,
-          "p95": 870.12151187,
-          "std": 15.99569877
+          "max": 861.61132951,
+          "mean": 844.21860457,
+          "min": 823.27179442,
+          "p5": 825.51369037,
+          "p50": 843.59044149,
+          "p95": 860.91670026,
+          "std": 16.04868062
         },
         "route_position_centroid_lat_deg": 52.00048109,
         "route_position_centroid_lon_deg": 4.00096212
@@ -912,13 +919,13 @@
         "elapsed_time_s": 160.0,
         "energy_remaining_wh": {
           "count": 5,
-          "max": 870.11790792,
-          "mean": 852.90063847,
-          "min": 831.96140503,
-          "p5": 834.23372602,
-          "p50": 852.13592162,
-          "p95": 869.48731589,
-          "std": 16.00786072
+          "max": 859.94466285,
+          "mean": 842.55193791,
+          "min": 821.60512775,
+          "p5": 823.84702371,
+          "p50": 841.92377482,
+          "p95": 859.25003359,
+          "std": 16.04868062
         },
         "route_position_centroid_lat_deg": 52.00031442,
         "route_position_centroid_lon_deg": 4.00062879
@@ -929,13 +936,13 @@
         "elapsed_time_s": 165.0,
         "energy_remaining_wh": {
           "count": 5,
-          "max": 869.48027517,
-          "mean": 852.25733934,
-          "min": 831.30295274,
-          "p5": 833.57756795,
-          "p50": 851.4829412,
-          "p95": 868.8531199,
-          "std": 16.02002733
+          "max": 858.27799618,
+          "mean": 840.88527124,
+          "min": 819.93846108,
+          "p5": 822.18035704,
+          "p50": 840.25710816,
+          "p95": 857.58336693,
+          "std": 16.04868062
         },
         "route_position_centroid_lat_deg": 52.00014775,
         "route_position_centroid_lon_deg": 4.00029547
@@ -946,13 +953,13 @@
         "elapsed_time_s": 170.0,
         "energy_remaining_wh": {
           "count": 5,
-          "max": 868.84264242,
-          "mean": 851.70278779,
-          "min": 830.82353363,
-          "p5": 833.10417129,
-          "p50": 850.87845628,
-          "p95": 868.22263087,
-          "std": 15.94764178
+          "max": 856.61132951,
+          "mean": 839.44579608,
+          "min": 818.72496109,
+          "p5": 820.97806818,
+          "p50": 838.71422139,
+          "p95": 855.92665798,
+          "std": 15.83346003
         },
         "route_position_centroid_lat_deg": 52.00000379,
         "route_position_centroid_lon_deg": 4.00000759
@@ -963,13 +970,13 @@
         "elapsed_time_s": 170.56895169,
         "energy_remaining_wh": {
           "count": 5,
-          "max": 868.77008598,
-          "mean": 851.6882765,
-          "min": 830.82353363,
-          "p5": 833.10417129,
-          "p50": 850.87845628,
-          "p95": 868.16458571,
-          "std": 15.92816775
+          "max": 856.42167895,
+          "mean": 839.40786597,
+          "min": 818.72496109,
+          "p5": 820.97806818,
+          "p50": 838.71422139,
+          "p95": 855.77493753,
+          "std": 15.78220274
         },
         "route_position_centroid_lat_deg": 52.0,
         "route_position_centroid_lon_deg": 4.0

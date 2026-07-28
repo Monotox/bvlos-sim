@@ -278,6 +278,7 @@ def build_estimation_context(
     return EstimationContext(
         mission=mission,
         vehicle=vehicle,
+        verified_calibration=vehicle.verified_calibration,
         wind_provider=wind_provider,
         terrain_provider=terrain_provider,
         population_provider=population_provider,

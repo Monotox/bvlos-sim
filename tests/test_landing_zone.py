@@ -621,3 +621,52 @@ def test_divert_reserve_just_below_the_threshold_is_infeasible() -> None:
     assert result.failure.code == FailureCode.LANDING_ZONE_REACHABLE_BUT_BELOW_RESERVE
     short = next(state for state in result.landing_zone.states if not state.reserve_ok)
     assert short.reserve_after_divert_wh < result.landing_zone.reserve_threshold_wh
+
+
+def test_state_reserve_percent_is_a_share_of_the_deliverable_capacity() -> None:
+    """The state percentage divided a derated numerator by the nameplate.
+
+    energy_remaining_before_divert_wh counts down from the deliverable
+    capacity, so reporting the post-divert reserve as a fraction of
+    battery_capacity_wh was a third convention: it matched neither the Wh gate
+    it sits beside nor energy.reserve_at_landing_percent. On a pack at
+    usable_capacity_fraction 0.70 it understated every state's margin by the
+    full derating.
+    """
+
+    mission = make_mission()
+    mission.route = [mission.route[1]]
+    mission.constraints.require_rth_reserve = False
+    vehicle = make_vehicle()
+    vehicle.energy = vehicle.energy.model_copy(
+        update={"usable_capacity_fraction": 0.70}
+    )
+
+    result = try_estimate_mission_distance_time(
+        mission,
+        vehicle,
+        landing_zones=[_point_zone("wp1_lz", lat=52.001, lon=4.002)],
+    )
+
+    assert result.energy is not None
+    assert result.landing_zone is not None
+    deliverable_capacity_wh = result.energy.deliverable_capacity_wh
+    assert deliverable_capacity_wh == pytest.approx(
+        vehicle.energy.battery_capacity_wh * 0.70
+    )
+    scored = [
+        state
+        for state in result.landing_zone.states
+        if state.reserve_after_divert_percent is not None
+    ]
+    assert scored
+    for state in scored:
+        assert state.reserve_after_divert_percent == pytest.approx(
+            state.reserve_after_divert_wh / deliverable_capacity_wh * 100.0
+        )
+        # The nameplate denominator understated the margin by the derating.
+        assert state.reserve_after_divert_percent > (
+            state.reserve_after_divert_wh
+            / result.energy.battery_capacity_wh
+            * 100.0
+        )

@@ -223,7 +223,7 @@ class EnergyEstimate(BaseModel):
 
     @property
     def deliverable_capacity_wh(self) -> float:
-        """Full-charge energy the pack can deliver, after usable-curve derating.
+        """Full-charge energy the pack can deliver after scalar derating.
 
         Derived rather than serialized, so contingency checks can budget
         against the derated pack without widening the result contract.

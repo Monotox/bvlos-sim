@@ -126,7 +126,7 @@ def test_battery_meter_noise_affects_energy_estimation_error() -> None:
     mission, vehicle = _mission_vehicle()
     # Keep the deterministic baseline barely above its required reserve so the
     # stochastic power and meter-error distributions can cross the threshold.
-    low_energy = vehicle.energy.model_copy(update={"battery_capacity_wh": 70.0})
+    low_energy = vehicle.energy.model_copy(update={"battery_capacity_wh": 84.0})
     low_battery_vehicle = vehicle.model_copy(update={"energy": low_energy})
     parameters = UncertaintyParameters(
         cruise_power_w=UniformDistribution(kind="uniform", low=400.0, high=500.0)

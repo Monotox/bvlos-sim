@@ -1,7 +1,7 @@
 """Deterministic mission energy feasibility evaluation."""
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 
 from bvlos_sim.estimator.core.constants import SECONDS_PER_HOUR
@@ -30,6 +30,7 @@ from bvlos_sim.estimator.math.dubins import (
     sample_dubins_path,
 )
 from bvlos_sim.estimator.math.wind_triangle import solve_wind_triangle
+from bvlos_sim.schemas.mission import MissionPlan
 from bvlos_sim.schemas.vehicle import VehicleProfile
 from bvlos_sim.schemas.vehicle_energy import EnergyModel
 
@@ -48,6 +49,13 @@ _INDUCED_POWER_SOURCES = frozenset(
         EnergyPowerSource.DESCENT_POWER,
     }
 )
+# Phases flown at a sustained bank, so the wings carry more than the aircraft's
+# weight for the whole leg. A TURN_ARC is a constant-radius fillet at
+# performance.turn_radius_m by construction, and a fixed-wing LOITER_DWELL is a
+# constant-radius orbit at the same radius (loiter.py resolves the dwell that
+# way; a hover-capable dwell is billed at hover power and never reaches here).
+_SUSTAINED_BANK_PHASES = frozenset({LegPhase.TURN_ARC, LegPhase.LOITER_DWELL})
+_STANDARD_GRAVITY_MPS2 = 9.80665
 # Upper bound on emergency/RTH path sample spacing, independent of the transit
 # sampling option so a coarse transit setting cannot coarsen contingency energy.
 _EMERGENCY_SAMPLE_LENGTH_M = 100.0
@@ -130,6 +138,21 @@ def evaluate_energy_feasibility(
     _warn_for_missing_energy_references(context, energy_model)
 
     hover_capable = context.capabilities.hover
+    if hover_capable and energy_model.descent_power_w is None:
+        context.warnings.append(
+            EstimatorWarning(
+                code=WarningCode.HOVER_POWER_USED_AS_DESCENT_POWER,
+                message=(
+                    "vehicle.energy.descent_power_w is missing, so powered "
+                    "descent is billed at hover power. The substitution is "
+                    "conservative but unmeasured; declare descent_power_w to "
+                    "budget the descent against the aircraft's real draw."
+                ),
+                leg_index=None,
+                route_item_index=None,
+                route_item_id=None,
+            )
+        )
     energy_legs: list[EnergyLegEstimate] = []
     for leg in context.route_legs:
         power, failure = _resolve_leg_energy(
@@ -265,11 +288,12 @@ def _density_scaling_is_material(context: EstimationContext) -> bool:
     those bound the mean altitudes _apply_energy_fidelity costs the legs at.
     """
 
+    offset_c = mission_isa_temperature_offset_c(context.mission)
     sea_level_density_kgm3 = isa_air_density_kgm3(0.0)
     for leg in context.route_legs:
         for altitude_amsl_m in (leg.start_alt_amsl_m, leg.end_alt_amsl_m):
             density_ratio = sea_level_density_kgm3 / isa_air_density_kgm3(
-                altitude_amsl_m
+                altitude_amsl_m, temperature_offset_c=offset_c
             )
             multiplier = max(density_ratio, 1.0 / density_ratio)
             if multiplier >= _DENSITY_SCALING_MATERIAL_MULTIPLIER:
@@ -349,13 +373,44 @@ def _resolve_climb_power(
     return _resolve_cruise_power(energy_model, leg)
 
 
+def descent_power_fallback_w(
+    energy_model: EnergyModel,
+    *,
+    hover_capable: bool,
+) -> float | None:
+    """Power to bill a powered descent against when the profile omits one.
+
+    A hover-capable aircraft descends on its lift rotors, so cruise power — the
+    cheapest number in the profile — is the wrong stand-in for one of the most
+    expensive phases, and it is wrong in the optimistic direction: the shipped
+    reference profile understated worst-case RTH energy by 37% this way. No
+    shipped vehicle declares ``descent_power_w`` and the reference calibration
+    reports it as unfittable, so the fallback is the path that runs in practice.
+
+    ``hover_power_w`` is mandatory for hover-capable vehicles and bounds powered
+    descent from above, which makes it the conservative substitute. A fixed wing
+    genuinely descends at or below cruise power, so cruise stays correct there.
+    """
+    if energy_model.descent_power_w is not None:
+        return energy_model.descent_power_w
+    if hover_capable:
+        return energy_model.hover_power_w
+    return energy_model.cruise_power_w
+
+
 def _resolve_descent_power(
     energy_model: EnergyModel,
     leg: LegEstimate,
+    *,
+    hover_capable: bool,
 ) -> tuple[EnergyPower, EstimatorFailure | None]:
     power_w = energy_model.descent_power_w
     if power_w is not None:
         return _validate_leg_power(power_w, EnergyPowerSource.DESCENT_POWER, leg)
+    if hover_capable:
+        return _require_leg_power(
+            energy_model.hover_power_w, EnergyPowerSource.HOVER_POWER, leg
+        )
     return _resolve_cruise_power(energy_model, leg)
 
 
@@ -379,8 +434,9 @@ def _resolve_landing_transit_power(
     energy_model: EnergyModel,
     leg: LegEstimate,
 ) -> tuple[EnergyPower, EstimatorFailure | None]:
-    if leg.vertical_delta_m < 0:
-        return _resolve_descent_power(energy_model, leg)
+    # Reached only for a level landing transit: _resolve_leg_power routes every
+    # leg with a non-zero vertical delta to the climb or descent resolver before
+    # consulting the per-phase table this function sits in.
     return _resolve_cruise_power(energy_model, leg)
 
 
@@ -424,7 +480,7 @@ def _resolve_leg_power(
     if leg.vertical_delta_m > 0.0:
         return _resolve_climb_power(energy_model, leg)
     if leg.vertical_delta_m < 0.0:
-        return _resolve_descent_power(energy_model, leg)
+        return _resolve_descent_power(energy_model, leg, hover_capable=hover_capable)
 
     resolver = _LEG_POWER_RESOLVERS.get(leg.phase)
     if resolver is not None:
@@ -542,12 +598,76 @@ def _apply_energy_fidelity(
     leg: LegEstimate,
     power: EnergyPower,
 ) -> EnergyPower:
-    return _adjust_power_for_reference_conditions(
+    adjusted = _adjust_power_for_reference_conditions(
         vehicle=context.vehicle,
         source=power.source,
         base_power_w=power.power_w,
         altitude_amsl_m=(leg.start_alt_amsl_m + leg.end_alt_amsl_m) * 0.5,
+        isa_temperature_offset_c=mission_isa_temperature_offset_c(context.mission),
     )
+    load_factor_multiplier = _load_factor_power_multiplier(
+        context.vehicle,
+        leg,
+        adjusted.source,
+    )
+    if load_factor_multiplier is None:
+        return adjusted
+    return replace(adjusted, power_w=adjusted.power_w * load_factor_multiplier)
+
+
+def _load_factor_power_multiplier(
+    vehicle: VehicleProfile,
+    leg: LegEstimate,
+    source: EnergyPowerSource,
+) -> float | None:
+    """Bound on what a leg's sustained bank adds to its cruise-power draw.
+
+    A coordinated level turn of radius R at true airspeed V needs bank
+    ``tan(phi) = V**2 / (g*R)`` and so a load factor ``n = sec(phi)``: the wings
+    carry ``n`` times the weight for the whole leg. Induced power at fixed TAS
+    grows with the square of the lift, so the induced share of cruise power is
+    multiplied by ``n**2 = sec(phi)**2 = 1 + tan(phi)**2`` while the parasite
+    share is unchanged. Neither was charged at all: turn_arc.py maps TURN_ARC
+    straight onto the cruise resolver, and a fixed-wing circular loiter was
+    billed at flat cruise power for its whole duration. For the shipped
+    quadplane (turn_radius_m 80 m, TAS 18 m/s) that is a 22.44 deg bank,
+    n = 1.0819, n**2 = 1.1706 — a 600 s orbit costing 75.00 Wh of a leg that
+    never fell below the reference cruise condition.
+
+    The exact correction is ``1 + f*(n**2 - 1)`` for an induced fraction f, and
+    _density_power_multiplier already records why f is unavailable: one
+    calibrated cruise number cannot separate parasite from induced power. The
+    same module's answer to that indeterminacy is to take the directional bound
+    that never reduces the power, so this takes f = 1 and returns n**2.
+
+    f = 1 is a genuine bound rather than a plausible operating point, and the
+    tighter-looking bounds are not safe. f = 0.5 holds only at or above the
+    minimum-drag speed; a propeller aircraft loitering for endurance flies near
+    the minimum-power speed, about 0.76 of V_md, where induced drag is three
+    times parasite and f reaches 0.75. Nothing in the profile says which speed
+    a declared loiter is flown at, so f = 1 is the only value that cannot be
+    exceeded. For a typical f near 0.3 the true penalty on the orbit above is
+    about 5 %, against the 17 % billed here: the bound overstates, which is the
+    direction a preflight reserve gate has to err in.
+
+    Returns None whenever the leg is not flown at a sustained bank or the
+    geometry is unavailable, leaving the power exactly as calibrated.
+    """
+
+    if source != EnergyPowerSource.CRUISE_POWER:
+        return None
+    if leg.phase not in _SUSTAINED_BANK_PHASES:
+        return None
+    turn_radius_m = vehicle.performance.turn_radius_m
+    tas_mps = leg.tas_mps
+    if turn_radius_m is None or tas_mps is None:
+        return None
+    if not (math.isfinite(turn_radius_m) and math.isfinite(tas_mps)):
+        return None
+    if turn_radius_m <= 0.0 or tas_mps <= 0.0:
+        return None
+    tan_bank = tas_mps**2 / (_STANDARD_GRAVITY_MPS2 * turn_radius_m)
+    return 1.0 + tan_bank**2
 
 
 def adjusted_cruise_power_w(
@@ -558,6 +678,7 @@ def adjusted_cruise_power_w(
     return adjusted_cruise_power_for_vehicle(
         context.vehicle,
         altitude_amsl_m=altitude_amsl_m,
+        isa_temperature_offset_c=mission_isa_temperature_offset_c(context.mission),
     )
 
 
@@ -565,12 +686,14 @@ def adjusted_cruise_power_for_vehicle(
     vehicle: VehicleProfile,
     *,
     altitude_amsl_m: float,
+    isa_temperature_offset_c: float = 0.0,
 ) -> float:
     return _adjust_power_for_reference_conditions(
         vehicle=vehicle,
         source=EnergyPowerSource.CRUISE_POWER,
         base_power_w=vehicle.energy.cruise_power_w,
         altitude_amsl_m=altitude_amsl_m,
+        isa_temperature_offset_c=isa_temperature_offset_c,
     ).power_w
 
 
@@ -580,12 +703,14 @@ def _adjust_power_for_reference_conditions(
     source: EnergyPowerSource,
     base_power_w: float,
     altitude_amsl_m: float,
+    isa_temperature_offset_c: float = 0.0,
 ) -> EnergyPower:
     mass_multiplier = _mass_power_multiplier(vehicle, source)
     density_multiplier = _density_power_multiplier(
         vehicle,
         source,
         altitude_amsl_m,
+        isa_temperature_offset_c=isa_temperature_offset_c,
     )
     if mass_multiplier is None and density_multiplier is None:
         return EnergyPower(power_w=base_power_w, source=source)
@@ -619,16 +744,33 @@ def _mass_power_multiplier(
     return (operating_mass_kg / reference_mass_kg) ** exponent
 
 
+def mission_isa_temperature_offset_c(mission: MissionPlan) -> float:
+    """Forecast deviation from the ISA standard day, in kelvin.
+
+    isa_air_density_kgm3 has always accepted this, and nothing ever passed it:
+    every density correction in the estimator assumed a standard day. Air at
+    ISA+25 is about 8% less dense than standard at sea level, and less dense
+    air costs more power, so a summer mission was scaled as though it were
+    flying in spring.
+    """
+    estimation = mission.estimation
+    return 0.0 if estimation is None else estimation.isa_temperature_offset_c
+
+
 def _density_power_multiplier(
     vehicle: VehicleProfile,
     source: EnergyPowerSource,
     altitude_amsl_m: float,
+    *,
+    isa_temperature_offset_c: float = 0.0,
 ) -> float | None:
     reference_density_kgm3 = vehicle.energy.reference_density_kgm3
     if reference_density_kgm3 is None:
         return None
 
-    actual_density_kgm3 = isa_air_density_kgm3(altitude_amsl_m)
+    actual_density_kgm3 = isa_air_density_kgm3(
+        altitude_amsl_m, temperature_offset_c=isa_temperature_offset_c
+    )
     density_ratio = reference_density_kgm3 / actual_density_kgm3
     if source in _INDUCED_POWER_SOURCES:
         # Momentum theory: induced rotor power varies with 1/sqrt(rho).
@@ -731,7 +873,7 @@ def _build_energy_estimate(
             total_energy_wh <= energy_model.battery_capacity_wh
             and reserve_at_landing_wh >= reserve_threshold_wh
             and (
-                energy_model.usable_capacity_curve is None
+                energy_model.usable_capacity_fraction >= 1.0
                 or total_energy_wh <= usable_energy_wh
             )
         ),
@@ -745,6 +887,35 @@ def _build_energy_estimate(
         legs=legs,
         rth_reserve_timeline=rth_timeline,
     ), None
+
+
+def reserve_percent_of_deliverable(
+    reserve_wh: float,
+    *,
+    deliverable_capacity_wh: float,
+) -> float:
+    """Express a reserve figure as a percentage of the capacity that delivers it.
+
+    Every reserve percentage this estimator reports goes through here, so the
+    figures an operator compares side by side share one denominator. The
+    denominator is the deliverable capacity because ``reserve_at_landing_wh``,
+    the RTH timeline, the divert legs and the landing-zone states all measure
+    their *numerators* against the derated pack; dividing one of those by the
+    nameplate produced a percentage of nothing in particular.
+
+    Only the percentages move. Every Wh gate keeps the basis it already had —
+    in particular ``reserve_threshold_wh`` stays a percentage of the nameplate
+    capacity, so no GO/NO-GO verdict changes and a derated aircraft does not
+    become easier to clear than a healthy one.
+
+    A pack may be declared to deliver nothing. There is no fraction of zero to
+    report, so the percentage is zero; the Wh figures and the reserve gates
+    still fail closed on their own.
+    """
+
+    if deliverable_capacity_wh <= 0.0:
+        return 0.0
+    return reserve_wh / deliverable_capacity_wh * 100.0
 
 
 def _reserve_at_landing(
@@ -769,33 +940,39 @@ def _reserve_at_landing(
     reaches zero exactly when the pack is exhausted. Against the nameplate it
     could not fall below the derated fraction the curve removed, so a pack
     that could deliver nothing still reported reserve left.
+
+    The same contradiction survived one level up, between this percentage and
+    the *threshold* percentage printed beside it. reserve_threshold_percent is
+    a percentage of the nameplate capacity — deliberately, so that derating a
+    pack cannot shrink the bar it has to clear — so the two numbers never
+    shared a denominator. A 126 Wh pack at usable_capacity_fraction 0.70 with
+    min_landing_reserve_percent 25 printed "Reserve threshold percent: 25.00"
+    directly above "Reserve at landing percent: 27.33" on a report whose
+    verdict was ``Feasible: false``. Renderers therefore re-express the
+    threshold against the deliverable capacity before printing it next to this
+    one; see reserve_percent_of_deliverable.
     """
 
     deliverable_capacity_wh = _deliverable_capacity_wh(energy_model)
     reserve_at_landing_wh = deliverable_capacity_wh - total_energy_wh
-    if deliverable_capacity_wh <= 0.0:
-        # A curve is allowed to declare a pack that delivers nothing, and the
-        # nameplate denominator used to absorb that. There is no fraction of
-        # zero to report, so the percentage is zero; the Wh figure and the
-        # reserve gate both still fail closed on their own.
-        return reserve_at_landing_wh, 0.0
     return (
         reserve_at_landing_wh,
-        reserve_at_landing_wh / deliverable_capacity_wh * 100.0,
+        reserve_percent_of_deliverable(
+            reserve_at_landing_wh,
+            deliverable_capacity_wh=deliverable_capacity_wh,
+        ),
     )
 
 
 def _deliverable_capacity_wh(energy_model: EnergyModel) -> float:
-    """Energy a full pack can actually deliver, after usable-curve derating.
+    """Energy a full pack can deliver after scalar capacity derating.
 
     Contingency checks must budget against this rather than the nameplate
-    capacity, otherwise declaring a derating curve tightens the mission gate
+    capacity, otherwise declaring a usable-capacity fraction tightens the mission gate
     while leaving every RTH and divert margin untouched.
     """
 
-    return energy_model.battery_capacity_wh * _usable_capacity_fraction_at_soc(
-        energy_model, soc=1.0
-    )
+    return energy_model.battery_capacity_wh * energy_model.usable_capacity_fraction
 
 
 def _usable_energy_wh(
@@ -804,29 +981,6 @@ def _usable_energy_wh(
     reserve_threshold_wh: float,
 ) -> float:
     return _deliverable_capacity_wh(energy_model) - reserve_threshold_wh
-
-
-def _usable_capacity_fraction_at_soc(
-    energy_model: EnergyModel,
-    *,
-    soc: float,
-) -> float:
-    curve = energy_model.usable_capacity_curve
-    if curve is None:
-        return 1.0
-    if soc <= curve[0].soc:
-        return curve[0].usable_fraction
-    for lower, upper in zip(curve, curve[1:]):
-        if soc <= upper.soc:
-            span = upper.soc - lower.soc
-            if span <= 0.0:
-                return upper.usable_fraction
-            fraction = (soc - lower.soc) / span
-            return (
-                lower.usable_fraction
-                + (upper.usable_fraction - lower.usable_fraction) * fraction
-            )
-    return curve[-1].usable_fraction
 
 
 def _build_rth_reserve_timeline(
@@ -1152,14 +1306,24 @@ def _emergency_vertical_energy(
     source = (
         EnergyPowerSource.CLIMB_POWER if climbing else EnergyPowerSource.DESCENT_POWER
     )
-    configured_power_w = (
-        energy_model.climb_power_w if climbing else energy_model.descent_power_w
-    )
-    base_power_w = (
-        energy_model.cruise_power_w
-        if configured_power_w is None
-        else configured_power_w
-    )
+    if climbing:
+        base_power_w = energy_model.climb_power_w or energy_model.cruise_power_w
+    else:
+        base_power_w = descent_power_fallback_w(
+            energy_model, hover_capable=context.capabilities.hover
+        )
+    if base_power_w is None:
+        return (
+            0.0,
+            0.0,
+            _leg_energy_failure(
+                kind=FailureKind.INVALID_INPUT,
+                code=FailureCode.INVALID_ENERGY_MODEL,
+                message="Emergency vertical-phase power is not configured.",
+                leg=leg,
+                context={"power_source": source.value},
+            ),
+        )
     if not math.isfinite(base_power_w) or base_power_w <= 0.0:
         return (
             0.0,
@@ -1178,6 +1342,7 @@ def _emergency_vertical_energy(
         source=source,
         base_power_w=base_power_w,
         altitude_amsl_m=(start_altitude_amsl_m + target_altitude_amsl_m) * 0.5,
+        isa_temperature_offset_c=mission_isa_temperature_offset_c(context.mission),
     )
     return (
         vertical_time_s,

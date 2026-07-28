@@ -157,6 +157,30 @@ def _render_leg_breakdown(result: MissionEstimate) -> Lines:
     return lines
 
 
+def threshold_percent_of_deliverable(energy: EnergyEstimate) -> float:
+    """The reserve bar, re-expressed against the capacity the pack delivers.
+
+    ``reserve_threshold_percent`` is a percentage of the *nameplate* capacity
+    and ``reserve_at_landing_percent`` is a percentage of the *deliverable*
+    capacity, so printing the two adjacent invited a comparison neither
+    supports. A 126 Wh pack at ``usable_capacity_fraction`` 0.70 with a 25 %
+    reserve policy rendered "Reserve threshold percent: 25.00" one line above
+    "Reserve at landing percent: 27.33" under "Feasible: `false`" — a landing
+    reserve reading 2.33 points clear of a bar it was 7.39 Wh short of.
+
+    Only the printed percentage moves onto the common denominator; the
+    threshold in Wh, and every gate that uses it, keep the nameplate basis.
+    That makes the rendered pair a faithful indicator of the reserve gate:
+    each of the three energy failure branches drives ``total_energy_wh`` above
+    ``deliverable_capacity_wh - reserve_threshold_wh``, so a failing route
+    always prints a landing percentage below the threshold percentage.
+    """
+
+    if energy.deliverable_capacity_wh <= 0.0:
+        return 0.0
+    return energy.reserve_threshold_wh / energy.deliverable_capacity_wh * 100.0
+
+
 def _render_energy_feasibility(energy: EnergyEstimate | None) -> Lines:
     if energy is None:
         return []
@@ -173,11 +197,16 @@ def _render_energy_feasibility(energy: EnergyEstimate | None) -> Lines:
         f"- Feasible: `{_fmt_bool(energy.is_feasible)}`",
         f"- Total energy Wh: `{_fmt(energy.total_energy_wh)}`",
         f"- Battery capacity Wh: `{_fmt(energy.battery_capacity_wh)}`",
+        f"- Deliverable capacity Wh: `{_fmt(energy.deliverable_capacity_wh)}`",
         f"- Usable energy Wh: `{_fmt(energy.usable_energy_wh)}`",
-        f"- Reserve threshold percent: `{_fmt(energy.reserve_threshold_percent)}`",
+        "- Reserve policy percent of battery capacity: "
+        f"`{_fmt(energy.reserve_threshold_percent)}`",
         f"- Reserve threshold Wh: `{_fmt(energy.reserve_threshold_wh)}`",
+        "- Reserve threshold percent of deliverable capacity: "
+        f"`{_fmt(threshold_percent_of_deliverable(energy))}`",
         f"- Reserve at landing Wh: `{_fmt(energy.reserve_at_landing_wh)}`",
-        f"- Reserve at landing percent: `{_fmt(energy.reserve_at_landing_percent)}`",
+        "- Reserve at landing percent of deliverable capacity: "
+        f"`{_fmt(energy.reserve_at_landing_percent)}`",
         f"- Energy legs: `{len(energy.legs)}`",
         *rth_line,
         *_render_energy_power_factors(energy),

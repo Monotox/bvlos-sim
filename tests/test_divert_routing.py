@@ -770,9 +770,11 @@ def test_divert_energy_includes_the_terminal_descent() -> None:
     transit_only_wh = (
         make_vehicle().energy.cruise_power_w * result.time_s / 3600.0
     )
-    # 400 m of descent at 2 m/s on 450 W is ~25 Wh on top of the transit.
+    # The fixture is a VTOL declaring no descent_power_w, so the descent is
+    # billed at hover power: 400 m at 2 m/s on 1200 W is ~66.7 Wh on top of
+    # the transit. Billing it at cruise understated the manoeuvre by 41.7 Wh.
     assert result.energy_wh > transit_only_wh
-    assert result.energy_wh == pytest.approx(transit_only_wh + 25.0, abs=1.0)
+    assert result.energy_wh == pytest.approx(transit_only_wh + 66.7, abs=1.0)
 
 
 def test_divert_rejects_a_crab_angle_the_vehicle_cannot_hold() -> None:
@@ -960,3 +962,84 @@ def test_divert_track_bearing_is_taken_to_the_ground_nearest_point() -> None:
     assert result.time_s == pytest.approx(
         result.distance_m / (cruise_speed_mps - headwind_mps), rel=1e-3
     )
+
+
+def _derated_energy(
+    *,
+    battery_capacity_wh: float = 900.0,
+    usable_fraction: float = 0.70,
+    reserve_percent: float = 25.0,
+) -> EnergyEstimate:
+    """An EnergyEstimate whose deliverable capacity is below its nameplate."""
+
+    deliverable_wh = battery_capacity_wh * usable_fraction
+    reserve_threshold_wh = battery_capacity_wh * reserve_percent / 100.0
+    return EnergyEstimate(
+        is_feasible=True,
+        total_energy_wh=0.0,
+        battery_capacity_wh=battery_capacity_wh,
+        usable_energy_wh=deliverable_wh - reserve_threshold_wh,
+        reserve_threshold_percent=reserve_percent,
+        reserve_threshold_wh=reserve_threshold_wh,
+        reserve_at_landing_wh=deliverable_wh,
+        reserve_at_landing_percent=100.0,
+        legs=[],
+    )
+
+
+def test_divert_reserve_percent_is_a_share_of_the_deliverable_capacity() -> None:
+    """The percentage divided a derated numerator by the nameplate capacity.
+
+    reserve_after_divert_wh counts down from deliverable_capacity_wh, so
+    dividing it by battery_capacity_wh produced a third convention that
+    matched neither the reserve gate beside it nor the landing reserve the
+    energy result reports. On a 900 Wh pack at usable_capacity_fraction 0.70
+    it understated every divert margin by the derating: a full pack with the
+    whole divert still to fly reported 70 %, not 100 %.
+    """
+
+    energy = _derated_energy()
+    zone = _point_zone("lz", lat=52.010, lon=4.010)
+
+    result = compute_divert_estimate(
+        action_lat=52.000,
+        action_lon=4.000,
+        action_at_timeline_index=0,
+        target_zone_id="lz",
+        landing_zones=[zone],
+        energy=energy,
+        mission=make_mission(),
+        vehicle=make_vehicle(),
+        action_altitude_amsl_m=120.0,
+    )
+
+    assert energy.deliverable_capacity_wh == pytest.approx(630.0)
+    assert result.energy_remaining_at_action_wh == pytest.approx(630.0)
+    assert result.reserve_after_divert_percent == pytest.approx(
+        result.reserve_after_divert_wh / energy.deliverable_capacity_wh * 100.0
+    )
+    # The nameplate denominator would have reported a materially lower figure.
+    assert result.reserve_after_divert_percent > (
+        result.reserve_after_divert_wh / energy.battery_capacity_wh * 100.0
+    )
+
+
+def test_unavailable_divert_reserve_percent_uses_the_same_denominator() -> None:
+    """The no-estimate path carried the nameplate denominator too."""
+
+    energy = _derated_energy()
+
+    result = compute_divert_estimate(
+        action_lat=52.000,
+        action_lon=4.000,
+        action_at_timeline_index=0,
+        target_zone_id="missing",
+        landing_zones=[],
+        energy=energy,
+        mission=make_mission(),
+        vehicle=make_vehicle(),
+    )
+
+    assert result.is_feasible is False
+    assert result.reserve_after_divert_wh == pytest.approx(630.0)
+    assert result.reserve_after_divert_percent == pytest.approx(100.0)
