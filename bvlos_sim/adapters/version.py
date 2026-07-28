@@ -4,7 +4,6 @@ import os
 import re
 import sys
 import tomllib
-import warnings
 from importlib import metadata as importlib_metadata
 from pathlib import Path
 
@@ -26,6 +25,43 @@ UNKNOWN_VERSION = "0+unknown"
 # In a vendored deployment this is the *host application's* directory instead,
 # which is why the file found there must identify itself before it is trusted.
 _CHECKOUT_ROOT = Path(__file__).resolve().parents[2]
+
+
+# One refusal per process: tool_version() is consulted for every envelope that
+# is built, and repeating the notice per field would bury it in its own noise.
+_override_refusal_reported = False
+
+
+def _refuse_override(override: str) -> None:
+    """Say the override was ignored, on a path that cannot abort the run.
+
+    This was a ``warnings.warn(..., RuntimeWarning)``. Under ``-W error`` /
+    ``PYTHONWARNINGS=error`` — standard CI hardening, and what a caller sets to
+    make a library's own deprecations fatal — that raises, so a stale
+    ``BVLOS_SIM_TOOL_VERSION`` left in a shell profile killed every command with
+    exit 1, a code outside the documented set, for an input the tool had already
+    decided to ignore. A refusal must never be more destructive than the thing
+    it refuses.
+
+    stderr keeps the notice where an operator and a CI log both see it while
+    leaving stdout — the artifact — untouched. It is emitted once per process
+    because ``tool_version()`` is called per envelope field, and a write that
+    fails (closed or full stderr) is dropped rather than escalated, for the
+    same reason the warning is gone.
+    """
+    global _override_refusal_reported
+    if _override_refusal_reported:
+        return
+    _override_refusal_reported = True
+    try:
+        print(
+            f"Warning: ignoring {TOOL_VERSION_ENV}={override!r}. The tool "
+            "version recorded in an output envelope is provenance, not "
+            "configuration, and is overridable only under the test suite.",
+            file=sys.stderr,
+        )
+    except (OSError, ValueError):
+        pass
 
 
 def _running_under_pytest() -> bool:
@@ -50,7 +86,9 @@ def tool_version() -> str:
     golden fixtures stay version-agnostic across a release bump (Ticket 098).
 
     Anywhere else the resolved package version wins and the override is
-    refused out loud. It used to be honored unconditionally and silently, so
+    refused out loud — on stderr, see :func:`_refuse_override`, because a
+    refusal that can itself abort the CLI is worse than the misconfiguration.
+    It used to be honored unconditionally and silently, so
     ``BVLOS_SIM_TOOL_VERSION=99.99.99-EVIL`` relabelled every envelope, and a
     stale value left exported in a batch worker's shell profile mislabelled
     every artifact that worker produced — a trap ``docs/tickets/103`` already
@@ -60,13 +98,7 @@ def tool_version() -> str:
     if override:
         if _running_under_pytest():
             return override
-        warnings.warn(
-            f"Ignoring {TOOL_VERSION_ENV}={override!r}. The tool version "
-            "recorded in an output envelope is provenance, not configuration, "
-            "and is overridable only under the test suite.",
-            RuntimeWarning,
-            stacklevel=2,
-        )
+        _refuse_override(override)
     return resolved_package_version()
 
 

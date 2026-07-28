@@ -2,8 +2,12 @@
 
 from collections.abc import Iterable
 
-from bvlos_sim.adapters.operational_readiness import evaluate_operational_readiness
+from bvlos_sim.adapters.operational_readiness import (
+    OperationalReadiness,
+    evaluate_operational_readiness,
+)
 from bvlos_sim.estimator.core.enums import (
+    NON_WAIVABLE_WARNING_CODES,
     AssertionOutcome,
     EstimateStatus,
     FailureCode,
@@ -31,6 +35,54 @@ _SCENARIO_STATUS_LABELS: dict[ScenarioStatus, str] = {
     ScenarioStatus.FAILED: "FAILED",
     ScenarioStatus.ERROR: "ERROR",
 }
+
+
+# Name evaluate_operational_readiness() gives the roll-up of every warning the
+# run has not accepted. It is the one failed check --engineering-only may relax,
+# and only down to the codes that cannot be waived at all.
+WARNINGS_READINESS_CHECK = "warnings"
+
+
+def engineering_only_blockers(readiness: OperationalReadiness) -> list[str]:
+    """Return what still blocks success once missing evidence is forgiven.
+
+    ``--engineering-only`` exists to analyse a run whose operational evidence
+    has not been assembled yet, so it forgives missing evidence and the warnings
+    it is expected to produce along the way. It cannot forgive a check that ran
+    and failed, and it cannot forgive a non-waivable warning code: those report
+    the aircraft exceeding a limit its own profile declares, or evidence failing
+    its own invariants, which is why the mission schema refuses to let an
+    operator accept them either.
+
+    This is the floor ``estimate`` has always applied. ``batch`` and
+    ``scenario`` passed the flag straight through and dropped it, so a mission
+    carrying ``GEOFENCE_ZERO_ZONES`` exited 10 through ``estimate
+    --engineering-only`` and 0 through ``batch --engineering-only``, and
+    ``--format summary`` printed ``FEASIBLE`` beside exit 10 because the token
+    came from the raw estimator status. Taking a readiness rather than an
+    estimate lets the scenario surfaces, whose readiness also carries the
+    scenario's own assertion evidence, share the one rule.
+    """
+    blockers = [
+        check
+        for check in readiness.failed_checks
+        if check != WARNINGS_READINESS_CHECK
+    ]
+    blockers.extend(
+        code for code in readiness.warning_codes if code in NON_WAIVABLE_WARNING_CODES
+    )
+    return blockers
+
+
+def readiness_is_acceptable(
+    readiness: OperationalReadiness,
+    *,
+    engineering_only: bool,
+) -> bool:
+    """Whether a readiness verdict clears the bar the caller asked for."""
+    if engineering_only:
+        return not engineering_only_blockers(readiness)
+    return readiness.is_go
 
 
 def _join_fields(fields: Iterable[str | None]) -> str:
@@ -89,13 +141,15 @@ def operational_status_label(
     ``line.split()[0]`` (``awk '{print $1}'``) and compare for equality.
 
     ``engineering_only`` mirrors the non-operational analysis mode of
-    ``estimate`` and ``batch``: it reports the pure-physics status, which is
-    what those callers already gate their exit code on.
+    ``estimate`` and ``batch``. It relaxes the gate to exactly what those
+    callers gate their exit code on — see :func:`engineering_only_blockers` —
+    and not to the raw estimator status. Reading the raw status printed
+    ``FEASIBLE`` beside exit 10 for a mission carrying a non-waivable warning,
+    reintroducing the renderer/verdict split this function exists to close.
     """
-    if (
-        estimate.status == EstimateStatus.SUCCESS
-        and not engineering_only
-        and not evaluate_operational_readiness(estimate).is_go
+    if estimate.status == EstimateStatus.SUCCESS and not readiness_is_acceptable(
+        evaluate_operational_readiness(estimate),
+        engineering_only=engineering_only,
     ):
         return _ESTIMATE_STATUS_LABELS[EstimateStatus.INFEASIBLE]
     return _ESTIMATE_STATUS_LABELS.get(estimate.status, "ERROR")

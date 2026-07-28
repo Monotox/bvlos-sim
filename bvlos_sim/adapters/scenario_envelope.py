@@ -22,7 +22,7 @@ from bvlos_sim.estimator.core.scenario import (
     TimelinePoint,
 )
 
-SCENARIO_REPORT_SCHEMA_VERSION = "scenario-report.v3"
+SCENARIO_REPORT_SCHEMA_VERSION = "scenario-report.v4"
 SCENARIO_INPUT_SCHEMA_VERSION = "scenario.v1"
 
 
@@ -46,7 +46,7 @@ class ScenarioProvenance(BaseModel):
 class ScenarioResultEnvelope(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    schema_version: Literal["scenario-report.v3"]
+    schema_version: Literal["scenario-report.v4"]
     tool_version: str
     scenario_schema_version: Literal["scenario.v1"]
     scenario_id: str

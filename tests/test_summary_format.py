@@ -152,6 +152,84 @@ def test_summary_status_token_is_exactly_matchable() -> None:
     assert blocked.split()[0] != allowed.split()[0]
 
 
+def test_engineering_only_summary_refuses_a_non_waivable_warning() -> None:
+    """The token was the raw estimator status, so it disagreed with exit 10.
+
+    ``--engineering-only`` forgives missing evidence and the warnings that come
+    with it; it has never forgiven a non-waivable code, because the mission
+    schema refuses to let an operator accept one either. The exit code applied
+    that floor and the summary line did not, so the mission an operator reads
+    at the flight line printed ``FEASIBLE`` while the process exited ``10``.
+    """
+    estimate = _estimate(
+        energy=_energy(), warnings=[_warning(WarningCode.GEOFENCE_ZERO_ZONES)]
+    )
+
+    output = format_estimate_summary(estimate, engineering_only=True)
+
+    assert output.split()[0] == "INFEASIBLE"
+    _assert_one_line(output)
+
+
+def test_engineering_only_summary_refuses_a_check_that_ran_and_failed() -> None:
+    """A failed check is not missing evidence, in any renderer."""
+    estimate = _estimate(energy=_energy()).model_copy(
+        update={"totals_are_partial": True}
+    )
+    assert "estimate_completeness" in evaluate_operational_readiness(
+        estimate
+    ).failed_checks
+
+    assert (
+        format_estimate_summary(estimate, engineering_only=True).split()[0]
+        == "INFEASIBLE"
+    )
+
+
+def test_engineering_only_summary_still_forgives_a_waivable_warning() -> None:
+    """The floor must not swallow the mode it is a floor under.
+
+    A waivable warning on a mission with no operational evidence is exactly
+    what ``--engineering-only`` exists to look past; tightening the token onto
+    the full readiness gate would have made the flag inert.
+    """
+    estimate = _estimate(
+        energy=_energy(), warnings=[_warning(WarningCode.LOITER_RADIUS_IGNORED)]
+    )
+    assert not evaluate_operational_readiness(estimate).is_go
+
+    assert (
+        format_estimate_summary(estimate, engineering_only=True).split()[0]
+        == "FEASIBLE"
+    )
+
+
+def test_the_engineering_only_floor_is_the_one_estimate_applies() -> None:
+    """Two copies of this rule exist; neither may drift from the other.
+
+    ``estimate`` decides its exit code with ``_engineering_only_blockers`` and
+    every renderer decides its token with ``summary.engineering_only_blockers``.
+    They are the same rule stated twice — an import would be circular — so this
+    pins them together instead.
+    """
+    from bvlos_sim.adapters.commands.estimate import _engineering_only_blockers
+    from bvlos_sim.adapters.summary import engineering_only_blockers
+
+    cases = (
+        _estimate(energy=_energy()),
+        _estimate(energy=_energy(), warnings=[_warning(WarningCode.MAX_WIND_EXCEEDED)]),
+        _estimate(
+            energy=_energy(), warnings=[_warning(WarningCode.LOITER_RADIUS_IGNORED)]
+        ),
+        _estimate(energy=_energy()).model_copy(update={"totals_are_partial": True}),
+    )
+
+    for estimate in cases:
+        assert engineering_only_blockers(
+            evaluate_operational_readiness(estimate)
+        ) == _engineering_only_blockers(estimate)
+
+
 def test_infeasible_estimate_summary_ends_with_failure_code() -> None:
     output = format_estimate_summary(
         _estimate(
@@ -834,3 +912,41 @@ def test_engineering_only_summary_token_agrees_with_its_exit_code() -> None:
     assert gated.stdout.split()[0] == "INFEASIBLE"
     assert engineering.exit_code == int(CliExitCode.SUCCESS)
     assert engineering.stdout.split()[0] == "FEASIBLE"
+
+
+def test_engineering_only_token_agrees_with_exit_10_too(tmp_path) -> None:
+    """The missing-evidence case alone left the disagreeing case untested.
+
+    The test above only exercises a mission ``--engineering-only`` legitimately
+    passes, so the suite stayed green while the mode that exits ``10`` printed
+    ``FEASIBLE``. Here the mission sets ``min_obstacle_clearance_m`` with no
+    obstacle asset, which raises the non-waivable ``OBSTACLE_ZERO_FEATURES``:
+    the clearance check ran and consulted nothing.
+    """
+    import yaml
+    from typer.testing import CliRunner
+
+    from bvlos_sim.adapters.cli import CliExitCode, app
+    from tests.helpers import make_mission_payload, make_vehicle_payload
+
+    mission_payload = make_mission_payload()
+    mission_payload["constraints"]["min_obstacle_clearance_m"] = 25.0
+    mission = tmp_path / "mission.yaml"
+    vehicle = tmp_path / "vehicle.yaml"
+    mission.write_text(yaml.safe_dump(mission_payload), encoding="utf-8")
+    vehicle.write_text(yaml.safe_dump(make_vehicle_payload()), encoding="utf-8")
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "estimate",
+            str(mission),
+            str(vehicle),
+            "--format",
+            "summary",
+            "--engineering-only",
+        ],
+    )
+
+    assert result.exit_code == int(CliExitCode.INFEASIBLE)
+    assert result.stdout.split()[0] == "INFEASIBLE"

@@ -32,21 +32,29 @@ from bvlos_sim.adapters.calibration.io import (
 from bvlos_sim.adapters.canonical_json import render_canonical_json
 from bvlos_sim.adapters.operational_readiness import evaluate_operational_readiness
 from bvlos_sim.estimator import try_estimate_mission_distance_time
-from bvlos_sim.estimator.core.enums import NON_WAIVABLE_WARNING_CODES, WarningCode
+from bvlos_sim.estimator.core.enums import (
+    NON_WAIVABLE_WARNING_CODES,
+    LegPhase,
+    WarningCode,
+)
+from bvlos_sim.estimator.execution.energy import descent_power_fallback_w
+from bvlos_sim.schemas.mission import MissionPlan
 from bvlos_sim.schemas.vehicle import VehicleProfile
 from bvlos_sim.schemas.vehicle_enums import CalibrationStatus
-from tests.helpers import make_mission
+from tests.helpers import make_mission, make_mission_payload
 from bvlos_sim.adapters.flight_log import ingest_dataflash_log
 from bvlos_sim.adapters.io import InputLoadError, load_vehicle
 from bvlos_sim.adapters.phase_segmentation import segment_trace
 from bvlos_sim.schemas.calibration import (
     CALIBRATION_PROFILE_SCHEMA_VERSION,
+    REQUIRED_ENERGY_CALIBRATION_PARAMETERS,
     CalibratedParameter,
     CalibratedParameterName,
     CalibrationLineageState,
     CalibrationProfile,
     CalibrationProvenance,
     VerifiedCalibration,
+    energy_calibration_coverage_gap,
 )
 from bvlos_sim.schemas.flight_log import (
     FlightTraceProvenance,
@@ -1621,3 +1629,319 @@ def test_the_narrow_seam_also_grants_no_credit_without_traces() -> None:
 
     assert vehicle.calibration_status is not CalibrationStatus.LOG_CALIBRATED
     assert vehicle.energy_calibration is None
+
+
+# ---------------------------------------------------------------------------
+# Coverage: which coefficients *this mission* bills against
+# ---------------------------------------------------------------------------
+
+
+_ALL_POWER_PARAMETERS = (
+    CalibratedParameterName.CRUISE_POWER_W,
+    CalibratedParameterName.CLIMB_POWER_W,
+    CalibratedParameterName.DESCENT_POWER_W,
+    CalibratedParameterName.HOVER_POWER_W,
+)
+
+
+def _power_fit(*names: CalibratedParameterName) -> CalibrationProfile:
+    """A profile fitting `names` at the values the reference vehicle declares.
+
+    Keeping the fitted values equal to the declared ones isolates the coverage
+    question: the energy figures are identical whichever subset is fitted, so a
+    verdict that changes changed because of what the fit covers.
+    """
+    declared = {
+        CalibratedParameterName.CRUISE_POWER_W: 450.0,
+        CalibratedParameterName.CLIMB_POWER_W: 1500.0,
+        CalibratedParameterName.DESCENT_POWER_W: 900.0,
+        CalibratedParameterName.HOVER_POWER_W: 1200.0,
+    }
+    return _calibration(
+        *(_calibrated_param(name, declared[name], unit="W") for name in names)
+    )
+
+
+def _complete_vehicle() -> VehicleProfile:
+    """The reference vehicle, which declares all four power coefficients."""
+    vehicle, _ = load_vehicle(
+        REPO_ROOT / "examples" / "vehicles" / "quadplane_v1_complete.yaml"
+    )
+    return vehicle
+
+
+def _partial_warnings(result) -> list[str]:
+    return [
+        warning.message
+        for warning in result.warnings
+        if warning.code is WarningCode.ENERGY_MODEL_PARTIALLY_CALIBRATED
+    ]
+
+
+def test_a_fit_covering_every_consumed_coefficient_is_clean() -> None:
+    """Full coverage of what the mission bills is silence, with no waiver."""
+    calibrated = _apply_verified(_complete_vehicle(), _power_fit(*_ALL_POWER_PARAMETERS))
+
+    result = try_estimate_mission_distance_time(make_mission(), calibrated)
+    codes = {warning.code for warning in result.warnings}
+
+    assert WarningCode.ENERGY_MODEL_UNCALIBRATED not in codes
+    assert WarningCode.ENERGY_MODEL_PARTIALLY_CALIBRATED not in codes
+    readiness = evaluate_operational_readiness(result)
+    assert readiness.acknowledged_warning_codes == []
+
+
+@pytest.mark.parametrize(
+    "omitted",
+    [
+        CalibratedParameterName.CLIMB_POWER_W,
+        CalibratedParameterName.DESCENT_POWER_W,
+        CalibratedParameterName.HOVER_POWER_W,
+    ],
+)
+def test_an_unfitted_coefficient_the_mission_consumes_is_named(
+    omitted: CalibratedParameterName,
+) -> None:
+    """The blocker: a cruise fit used to vouch for every coefficient.
+
+    Fitting cruise alone stamped the vehicle log_calibrated and silenced
+    ENERGY_MODEL_UNCALIBRATED for phases no trace had touched. The reference
+    mission climbs, hovers in a loiter dwell and descends on its RTL, so each of
+    these is really billed and each has to be reported by name.
+    """
+    fitted = tuple(name for name in _ALL_POWER_PARAMETERS if name is not omitted)
+    calibrated = _apply_verified(_complete_vehicle(), _power_fit(*fitted))
+
+    result = try_estimate_mission_distance_time(make_mission(), calibrated)
+    messages = _partial_warnings(result)
+
+    assert len(messages) == 1
+    assert omitted.value in messages[0]
+    for covered in fitted:
+        assert covered.value not in messages[0]
+    assert evaluate_operational_readiness(result).is_go is False
+
+
+def test_a_coefficient_no_leg_bills_against_is_not_demanded() -> None:
+    """Coverage is per mission, not per vehicle file.
+
+    Requiring every *declared* coefficient was the rejected alternative: the
+    reference vehicle declares a placeholder hover_power_w the shipped profile
+    reports as unfittable, and a route that never hovers is not made any less
+    trustworthy by that. This route has no loiter dwell, so hover is billed to
+    nothing and naming it would be noise.
+    """
+    mission_payload = make_mission_payload()
+    mission_payload["route"] = [
+        item for item in mission_payload["route"] if item["id"] != "loiter"
+    ]
+    mission = MissionPlan.model_validate(mission_payload)
+    calibrated = _apply_verified(
+        _complete_vehicle(),
+        _power_fit(
+            CalibratedParameterName.CRUISE_POWER_W,
+            CalibratedParameterName.CLIMB_POWER_W,
+            CalibratedParameterName.DESCENT_POWER_W,
+        ),
+    )
+
+    result = try_estimate_mission_distance_time(mission, calibrated)
+
+    assert _partial_warnings(result) == []
+
+
+def test_the_partial_code_is_waivable_and_leaves_the_waiver_on_the_record() -> None:
+    """A partly fitted profile must not be worth less than no profile at all.
+
+    Refusing outright would push operators back to manufacturer_derived, where
+    nothing is fitted and one line clears the way. The gap is a judgement an
+    operator can make and record instead.
+    """
+    assert (
+        WarningCode.ENERGY_MODEL_PARTIALLY_CALIBRATED.value
+        not in NON_WAIVABLE_WARNING_CODES
+    )
+
+    calibrated = _apply_verified(
+        _complete_vehicle(),
+        _power_fit(
+            CalibratedParameterName.CRUISE_POWER_W,
+            CalibratedParameterName.CLIMB_POWER_W,
+            CalibratedParameterName.HOVER_POWER_W,
+        ),
+    )
+    mission = make_mission()
+    blocked = evaluate_operational_readiness(
+        try_estimate_mission_distance_time(mission, calibrated)
+    )
+    assert "ENERGY_MODEL_PARTIALLY_CALIBRATED" in blocked.warning_codes
+    assert "warnings" in blocked.failed_checks
+
+    mission.constraints.accepted_warning_codes = sorted(blocked.warning_codes)
+    accepted = evaluate_operational_readiness(
+        try_estimate_mission_distance_time(mission, calibrated)
+    )
+
+    assert "ENERGY_MODEL_PARTIALLY_CALIBRATED" in accepted.acknowledged_warning_codes
+    assert "warnings" not in accepted.failed_checks
+
+
+def test_an_uncalibrated_vehicle_is_not_also_told_which_phases_it_missed() -> None:
+    """One answer per state: no fit at all is ENERGY_MODEL_UNCALIBRATED, alone.
+
+    Reporting both would say the fit misses a coefficient of a fit that does not
+    exist.
+    """
+    result = try_estimate_mission_distance_time(make_mission(), _complete_vehicle())
+    codes = {warning.code for warning in result.warnings}
+
+    assert WarningCode.ENERGY_MODEL_UNCALIBRATED in codes
+    assert WarningCode.ENERGY_MODEL_PARTIALLY_CALIBRATED not in codes
+
+
+def test_a_fit_missing_cruise_power_reports_the_uncalibrated_state_only() -> None:
+    """cruise_power_w short-circuits to no credit, so no coverage report follows."""
+    calibrated = _apply_verified(
+        _complete_vehicle(),
+        _power_fit(
+            CalibratedParameterName.CLIMB_POWER_W,
+            CalibratedParameterName.DESCENT_POWER_W,
+        ),
+    )
+
+    result = try_estimate_mission_distance_time(make_mission(), calibrated)
+    codes = {warning.code for warning in result.warnings}
+
+    assert WarningCode.ENERGY_MODEL_PARTIALLY_CALIBRATED not in codes
+
+
+def test_a_mixed_leg_horizontal_share_cannot_hide_an_unfitted_cruise_power() -> None:
+    """`EnergyLegEstimate.power_source` undercounts, and the rule survives it.
+
+    `_resolve_leg_energy` costs a mixed leg's vertical and horizontal shares
+    separately and reports only the vertical source, so cruise can be billed by
+    a leg that reports climb. What it hides is always exactly cruise_power_w —
+    the horizontal share has no other resolver — and cruise is required for any
+    credit at all, so the consumed set is seeded with it rather than read off
+    the legs.
+    """
+    assert CalibratedParameterName.CRUISE_POWER_W in REQUIRED_ENERGY_CALIBRATION_PARAMETERS
+    assert energy_calibration_coverage_gap(
+        [CalibratedParameterName.CLIMB_POWER_W],
+        REQUIRED_ENERGY_CALIBRATION_PARAMETERS,
+    ) == [CalibratedParameterName.CRUISE_POWER_W]
+
+
+def test_the_rth_descent_is_billed_even_when_no_leg_descends() -> None:
+    """The reserve gate flies a phase the route never does.
+
+    `_build_rth_reserve_timeline` estimates a return from the end of every leg
+    and bills the descent onto home. A route that climbs and stops still spends
+    descent power in the gate that decides whether it may fly.
+    """
+    mission_payload = make_mission_payload()
+    mission_payload["route"] = [
+        item for item in mission_payload["route"] if item["id"] in {"takeoff", "wp1"}
+    ]
+    mission = MissionPlan.model_validate(mission_payload)
+    calibrated = _apply_verified(
+        _complete_vehicle(),
+        _power_fit(
+            CalibratedParameterName.CRUISE_POWER_W,
+            CalibratedParameterName.CLIMB_POWER_W,
+        ),
+    )
+
+    result = try_estimate_mission_distance_time(mission, calibrated)
+    messages = _partial_warnings(result)
+
+    assert [leg.phase for leg in result.energy.legs] == [
+        LegPhase.VERTICAL_TAKEOFF,
+        LegPhase.TRANSIT,
+    ]
+    assert len(messages) == 1
+    assert CalibratedParameterName.DESCENT_POWER_W.value in messages[0]
+
+
+@pytest.mark.parametrize(
+    ("descent_power_w", "hover_capable", "expected"),
+    [
+        (900.0, True, CalibratedParameterName.DESCENT_POWER_W),
+        (None, True, CalibratedParameterName.HOVER_POWER_W),
+        (None, False, CalibratedParameterName.CRUISE_POWER_W),
+    ],
+)
+def test_the_contingency_ladder_matches_the_one_that_bills_the_descent(
+    descent_power_w: float | None,
+    hover_capable: bool,
+    expected: CalibratedParameterName,
+) -> None:
+    """The derived coefficient and the billed power must name the same number.
+
+    `_contingency_energy_parameters` mirrors `descent_power_fallback_w` because
+    the fallback returns a value and the coverage rule needs the field it came
+    out of. Pinning them together is what stops the mirror drifting.
+    """
+    energy = _complete_vehicle().energy.model_copy(
+        update={"descent_power_w": descent_power_w}
+    )
+
+    assert descent_power_fallback_w(energy, hover_capable=hover_capable) == getattr(
+        energy, expected.value
+    )
+
+
+def test_the_coverage_gap_ignores_kinematic_parameters() -> None:
+    """The fitter emits both kinds; only the energy ones answer this question."""
+    assert (
+        energy_calibration_coverage_gap(
+            [CalibratedParameterName.CRUISE_POWER_W],
+            [
+                CalibratedParameterName.CRUISE_POWER_W,
+                CalibratedParameterName.CLIMB_RATE_MPS,
+            ],
+        )
+        == []
+    )
+
+
+def test_the_coverage_gap_is_sorted_and_names_every_miss() -> None:
+    assert energy_calibration_coverage_gap(
+        [CalibratedParameterName.CRUISE_POWER_W],
+        _ALL_POWER_PARAMETERS,
+    ) == [
+        CalibratedParameterName.CLIMB_POWER_W,
+        CalibratedParameterName.DESCENT_POWER_W,
+        CalibratedParameterName.HOVER_POWER_W,
+    ]
+
+
+def test_the_shipped_reference_profile_leaves_a_gap_the_reference_mission_bills() -> None:
+    """The shipped example is honest about its own gap rather than sized to hide it.
+
+    The profile's notes report descent_power_w as unfittable from the example
+    trace, and the reference GO mission descends 120 m on its RTL. That is why
+    examples/missions/pipeline_demo_001_go.yaml acknowledges the code: the
+    alternative was to keep the threshold wide enough for the example to stay
+    green, which is how the warning stopped meaning anything.
+    """
+    vehicle, _ = load_vehicle(
+        REPO_ROOT / "examples" / "vehicles" / "quadplane_v1_complete.yaml"
+    )
+    calibrated, _ = load_and_apply_calibration(
+        vehicle, EXAMPLE_CALIBRATION, trace_paths=[EXAMPLE_TRACE]
+    )
+    evidence = calibrated.energy_calibration
+    assert evidence is not None
+
+    assert any(
+        "descent_power_w not fit" in note
+        for note in load_calibration_profile(EXAMPLE_CALIBRATION)[0].notes
+    )
+    assert energy_calibration_coverage_gap(
+        evidence.fitted_energy_parameters,
+        _ALL_POWER_PARAMETERS,
+    ) == [
+        CalibratedParameterName.DESCENT_POWER_W,
+        CalibratedParameterName.HOVER_POWER_W,
+    ]

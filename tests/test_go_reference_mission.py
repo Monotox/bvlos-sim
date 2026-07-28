@@ -76,15 +76,129 @@ def test_reference_mission_reaches_go() -> None:
     assert "Status: GO" in result.stdout
 
 
-def test_go_requires_no_warning_waiver() -> None:
-    """A GO that needs a waiver trains operators to waive warnings by habit."""
+def test_the_only_waiver_the_go_needs_is_the_calibration_gap_it_really_has() -> None:
+    """The reference GO waives exactly one code, and it is not a formality.
+
+    A GO reachable by waiving whatever happens to be red trains operators to
+    waive by habit, so this pins the list rather than merely bounding it. The
+    one code on it is `ENERGY_MODEL_PARTIALLY_CALIBRATED`: the shipped profile's
+    own notes report `descent_power_w` as unfittable from the example trace, and
+    this route descends 120 m on its RTL, so the descent is billed against the
+    vehicle file's declared 900 W. Inventing descent data or widening what
+    counts as calibrated would both hide that; acknowledging it puts the
+    operator's judgement of the gap on the record.
+    """
     readiness = _calibrated()["operational_readiness"]
 
     assert readiness["verdict"] == "go"
     assert readiness["is_go"] is True
-    assert readiness["warning_codes"] == []
+    assert readiness["warning_codes"] == ["ENERGY_MODEL_PARTIALLY_CALIBRATED"]
+    assert readiness["acknowledged_warning_codes"] == [
+        "ENERGY_MODEL_PARTIALLY_CALIBRATED"
+    ]
+    assert readiness["failed_checks"] == []
+
+
+def test_withdrawing_the_calibration_waiver_returns_the_mission_to_no_go(
+    tmp_path: Path,
+) -> None:
+    """The acknowledgement is load-bearing, not decoration in the example file."""
+    payload = yaml.safe_load(MISSION.read_text(encoding="utf-8"))
+    assert payload["constraints"]["accepted_warning_codes"] == [
+        "ENERGY_MODEL_PARTIALLY_CALIBRATED"
+    ]
+    del payload["constraints"]["accepted_warning_codes"]
+
+    exit_code, readiness = _readiness_for(
+        VEHICLE, mission=_rewritten_mission(payload, tmp_path)
+    )
+
+    assert exit_code == int(CliExitCode.INFEASIBLE)
+    assert readiness["is_go"] is False
+    assert readiness["warning_codes"] == ["ENERGY_MODEL_PARTIALLY_CALIBRATED"]
     assert readiness.get("acknowledged_warning_codes", []) == []
-    assert MISSION.read_text(encoding="utf-8").find("accepted_warning_codes") == -1
+    assert "warnings" in readiness["failed_checks"]
+
+
+def test_a_fabricated_unfitted_coefficient_cannot_ride_on_a_cruise_fit(
+    tmp_path: Path,
+) -> None:
+    """The blocker: one fitted phase used to vouch for every unfitted one.
+
+    The shipped profile fits `cruise_power_w` and `climb_power_w` and reports
+    `hover_power_w` and `descent_power_w` as unfittable. With those two edited
+    down to 1.0 W, the genuine fitted cruise untouched and the real traces
+    supplied, this mission printed `verdict: go`, `warnings: []` and 9.93 Wh
+    against the honest 24.92 Wh — a 60% understatement, silently, because
+    clearing `ENERGY_MODEL_UNCALIBRATED` was read as vouching for coefficients
+    no trace had ever touched.
+
+    `hover_power_w` is deliberately absent from the report: this route never
+    hovers, so the 1.0 W there is billed to nothing and naming it would be
+    noise. Only `descent_power_w`, which the route really bills against, is
+    named.
+    """
+    payload = yaml.safe_load(VEHICLE.read_text(encoding="utf-8"))
+    payload["energy"]["hover_power_w"] = 1.0
+    payload["energy"]["descent_power_w"] = 1.0
+    fabricated = tmp_path / "fabricated.yaml"
+    fabricated.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
+
+    mission_payload = yaml.safe_load(MISSION.read_text(encoding="utf-8"))
+    del mission_payload["constraints"]["accepted_warning_codes"]
+    exit_code, readiness = _readiness_for(
+        fabricated, mission=_rewritten_mission(mission_payload, tmp_path)
+    )
+
+    assert exit_code == int(CliExitCode.INFEASIBLE)
+    assert readiness["is_go"] is False
+    assert readiness["warning_codes"] == ["ENERGY_MODEL_PARTIALLY_CALIBRATED"]
+
+
+def test_the_reference_waiver_does_not_make_a_fabricated_coefficient_silent(
+    tmp_path: Path,
+) -> None:
+    """Waived is not the same as unreported, which is the whole repair.
+
+    The reference mission acknowledges the gap for its own declared 900 W
+    descent, and a waiver cannot judge magnitudes, so the same acknowledgement
+    covers a vehicle declaring 1.0 W. What it can no longer do is hide it: the
+    run names `descent_power_w`, the code appears in `warning_codes`, and the
+    GO exists only because someone wrote that code into the mission file. Before
+    the fix this run was indistinguishable from a fully fitted one — `warnings:
+    []`, nothing to review.
+    """
+    payload = yaml.safe_load(VEHICLE.read_text(encoding="utf-8"))
+    payload["energy"]["hover_power_w"] = 1.0
+    payload["energy"]["descent_power_w"] = 1.0
+    fabricated = tmp_path / "fabricated.yaml"
+    fabricated.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
+
+    result = runner.invoke(
+        app,
+        [
+            "estimate",
+            str(MISSION),
+            str(fabricated),
+            *CALIBRATION_ARGS,
+            "--format",
+            "json",
+        ],
+    )
+    envelope = json.loads(result.stdout)
+    readiness = envelope["operational_readiness"]
+
+    assert readiness["warning_codes"] == ["ENERGY_MODEL_PARTIALLY_CALIBRATED"]
+    assert readiness["acknowledged_warning_codes"] == [
+        "ENERGY_MODEL_PARTIALLY_CALIBRATED"
+    ]
+    message = next(
+        warning["message"]
+        for warning in envelope["result"]["warnings"]
+        if warning["code"] == "ENERGY_MODEL_PARTIALLY_CALIBRATED"
+    )
+    assert "descent_power_w" in message
+    assert "hover_power_w" not in message
 
 
 def test_every_gated_evidence_category_is_present_and_feasible() -> None:
@@ -124,12 +238,12 @@ def _vehicle_with(tmp_path: Path, **performance: object) -> Path:
     return path
 
 
-def _readiness_for(vehicle: Path) -> tuple[int, dict]:
+def _readiness_for(vehicle: Path, *, mission: Path = MISSION) -> tuple[int, dict]:
     result = runner.invoke(
         app,
         [
             "estimate",
-            str(MISSION),
+            str(mission),
             str(vehicle),
             *CALIBRATION_ARGS,
             "--format",
@@ -138,6 +252,16 @@ def _readiness_for(vehicle: Path) -> tuple[int, dict]:
     )
     assert result.stdout, result.output
     return result.exit_code, json.loads(result.stdout)["operational_readiness"]
+
+
+def _rewritten_mission(payload: dict, tmp_path: Path) -> Path:
+    """Write `payload` where the reference assets still resolve."""
+    assets = payload["assets"]
+    for name, value in list(assets.items()):
+        assets[name] = str((MISSION.parent / value).resolve())
+    path = tmp_path / "mission.yaml"
+    path.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
+    return path
 
 
 def test_deleting_max_wind_mps_blocks_the_go(tmp_path: Path) -> None:
@@ -258,7 +382,12 @@ def test_evidence_pointed_at_another_hemisphere_blocks_the_go(
 
     assert result.exit_code == int(CliExitCode.INFEASIBLE)
     assert readiness["is_go"] is False
-    assert set(readiness["warning_codes"]) == {
+    # The relocated mission keeps the reference's acknowledged calibration gap,
+    # so what has to be new here is the pair of coverage codes — and neither is
+    # waivable, which is what still blocks the verdict.
+    assert set(readiness["warning_codes"]) - set(
+        readiness["acknowledged_warning_codes"]
+    ) == {
         "GEOFENCE_COVERAGE_MISSING",
         "OBSTACLE_COVERAGE_MISSING",
     }

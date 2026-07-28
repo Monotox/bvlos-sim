@@ -129,7 +129,7 @@ def test_json_format_is_default() -> None:
     scenario_path = str(FIXTURE_ROOT / "passed" / "scenario.yaml")
     result = _run(["scenario", scenario_path])
     payload = json.loads(result.output)
-    assert payload["schema_version"] == "scenario-report.v3"
+    assert payload["schema_version"] == "scenario-report.v4"
 
 
 def test_v2_example_scenario_runs_from_cli() -> None:
@@ -297,13 +297,24 @@ def test_output_written_to_file(tmp_path: Path) -> None:
 
 
 def test_lz_availability_example_scenario_runs_from_cli() -> None:
+    """The scenario's assertions pass; the mission it describes is not flyable.
+
+    Every landing zone goes unavailable, so the estimate fails outright with
+    ``ALL_LANDING_ZONES_UNAVAILABLE``. ``--engineering-only`` forgives evidence
+    that was never assembled, not a check that ran and failed, so the exit code
+    is ``10`` here exactly as it is for ``estimate --engineering-only`` on the
+    same estimate. This assertion used to read ``0``: the scenario command
+    bypassed the readiness verdict entirely whenever the flag was set, which is
+    how a run reporting a landing-zone failure in its own payload still told a
+    caller the mission was fine.
+    """
     scenario_path = (
         REPO_ROOT / "examples/scenarios/pipeline_demo_001_lz_availability_scenario.yaml"
     )
 
     result = _run(["scenario", str(scenario_path)])
 
-    assert result.exit_code == 0
+    assert result.exit_code == int(CliExitCode.INFEASIBLE)
     payload = json.loads(result.output)
     assert payload["status"] == "passed"
     estimate = payload["estimate"]
@@ -459,3 +470,97 @@ def test_scenario_exit_code_and_checklist_agree_with_the_envelope_verdict(
         app, ["scenario", str(scenario_path), "--engineering-only"]
     )
     assert waived.exit_code == 0
+
+
+# ---------------------------------------------------------------------------
+# --engineering-only relaxes the readiness gate; it does not remove it
+# ---------------------------------------------------------------------------
+
+
+def _scenario_over(tmp_path: Path, mission: Path, vehicle: Path) -> Path:
+    """A scenario whose single assertion cannot fail, so only readiness grades it."""
+    path = tmp_path / "scenario.yaml"
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": "scenario.v1",
+                "scenario_id": "readiness-only",
+                "mission_file": str(mission),
+                "vehicle_file": str(vehicle),
+                "events": [
+                    {
+                        "event_id": "start",
+                        "kind": "observe",
+                        "trigger": "at_mission_start",
+                    }
+                ],
+                "assertions": [
+                    {
+                        "assertion_id": "estimate-runs",
+                        "kind": "field_ge",
+                        "field_path": "estimate.total_time_s",
+                        "expected": 0.0,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_scenario_engineering_only_still_blocks_a_non_waivable_warning(
+    tmp_path: Path,
+) -> None:
+    """``scenario`` dropped the floor ``estimate`` keeps, and exited 0 on a NO-GO.
+
+    ``_scenario_exit_code_for_result`` skipped the readiness verdict entirely
+    whenever the flag was set, so a mission carrying the non-waivable
+    ``OBSTACLE_ZERO_FEATURES`` — a clearance check that ran and consulted
+    nothing — exited 0 here and 10 through ``estimate --engineering-only``.
+    """
+    mission_payload = make_mission_payload()
+    mission_payload["constraints"]["min_obstacle_clearance_m"] = 25.0
+    mission = tmp_path / "mission.yaml"
+    vehicle = tmp_path / "vehicle.yaml"
+    mission.write_text(yaml.safe_dump(mission_payload), encoding="utf-8")
+    vehicle.write_text(yaml.safe_dump(make_vehicle_payload()), encoding="utf-8")
+
+    result = _run(["scenario", str(_scenario_over(tmp_path, mission, vehicle))])
+
+    assert result.exit_code == int(CliExitCode.INFEASIBLE), result.output
+    payload = json.loads(result.output)
+    assert payload["status"] == "passed"
+    assert "OBSTACLE_ZERO_FEATURES" in payload["operational_readiness"]["warning_codes"]
+
+
+def test_scenario_engineering_only_still_blocks_a_failed_check(
+    tmp_path: Path,
+) -> None:
+    """A check that ran and failed is not evidence that was never assembled.
+
+    The alpine over-range mission fails energy and RTH outright. ``estimate
+    --engineering-only`` exits 10 on it; wrapping it in a scenario whose only
+    assertion passes used to exit 0.
+    """
+    scenario = _scenario_over(
+        tmp_path,
+        REPO_ROOT / "examples/real_world/alpine_infeasible.yaml",
+        REPO_ROOT / "examples/real_world/quadplane_small_battery.yaml",
+    )
+
+    result = _run(["scenario", str(scenario)])
+
+    assert result.exit_code == int(CliExitCode.INFEASIBLE), result.output
+    failed = json.loads(result.output)["operational_readiness"]["failed_checks"]
+    assert "energy" in failed
+
+
+def test_scenario_engineering_only_still_forgives_missing_evidence() -> None:
+    """The floor must not swallow the mode it is a floor under."""
+    result = _run(["scenario", str(FIXTURE_ROOT / "passed" / "scenario.yaml")])
+
+    assert result.exit_code == int(CliExitCode.SUCCESS)
+    readiness = json.loads(result.output)["operational_readiness"]
+    assert readiness["verdict"] == "no_go"
+    assert readiness["missing_evidence"]

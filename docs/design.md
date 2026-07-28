@@ -51,8 +51,9 @@ reports that the limit is absent so the envelope cannot be checked at all, and
 ground-risk footprint fails its invariants. `GEOFENCE_ZERO_ZONES`,
 `GEOFENCE_COVERAGE_MISSING`, `OBSTACLE_ZERO_FEATURES` and
 `OBSTACLE_COVERAGE_MISSING` report that a gated evidence category was
-configured but consulted nothing. A mission file that could accept any of the
-eight would be waiving the aircraft's own envelope, or the check on evidence it
+configured but consulted nothing, and `OBSTACLE_KEEP_OUT_NOT_CONFIGURED`
+reports an obstacle set with no width to conflict against. A mission file that could accept any of the
+nine would be waiving the aircraft's own envelope, or the check on evidence it
 wrote itself, rather than a modeling caveat. The schema rejects them, so they
 always block.
 
@@ -117,7 +118,7 @@ imports are confined to `adapters/`. The stable Python surface is the
 ## Contracts
 
 Every input schema and output envelope is versioned (`mission.v7`,
-`estimator-envelope.v10`, …; `bvlos-sim schema-versions` prints the full set).
+`estimator-envelope.v11`, …; `bvlos-sim schema-versions` prints the full set).
 Within a published version: no field removals or renames, no enum or
 exit-code meaning changes, no renderer-dependent verdicts, byte-stable
 canonical JSON. Strict models reject unknown fields except in documented

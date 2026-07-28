@@ -132,7 +132,7 @@ def test_envelope_schema_rejects_wrong_contract_version() -> None:
     payload = json.loads(
         (FIXTURE_ROOT / "success" / "envelope.json").read_text(encoding="utf-8")
     )
-    payload["schema_version"] = "estimator-envelope.v8"
+    payload["schema_version"] = "estimator-envelope.v10"
 
     with pytest.raises(ValidationError):
         EstimatorResultEnvelope.model_validate(payload)

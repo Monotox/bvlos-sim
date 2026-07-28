@@ -48,6 +48,15 @@ and this project adheres to semantic versioning once public releases begin.
 
 ### Changed
 
+- **Output contract versions bumped: `estimator-envelope.v10` → `v11`,
+  `scenario-report.v3` → `v4`, `sora-envelope.v3` → `v4`,
+  `sora-assessment.v3` → `v4`.** These envelopes gained
+  `provenance.calibration_lineage`, new `WarningCode`/`FailureCode` members and
+  a changed `vehicle_schema_version` Literal while their version strings stood
+  still. The models are `extra="forbid"` with strict enums, so a consumer
+  pinned on the old version could not parse an envelope after the upgrade —
+  including an uncalibrated run, where the new field is simply `null`.
+
 - **`vehicle.v5` is now `vehicle.v6`.** `energy.usable_capacity_curve` is
   replaced by `energy.usable_capacity_fraction`, a single float in `(0, 1]`
   defaulting to `1.0`. The curve looked like a state-of-charge model but the
@@ -89,6 +98,43 @@ and this project adheres to semantic versioning once public releases begin.
   `Advisory warnings`, because not all of them are advisory.
 
 ### Fixed
+
+- **A calibration profile fitting `cruise_power_w` alone vouched for the
+  coefficients it never fitted.** Clearing `ENERGY_MODEL_UNCALIBRATED` said the
+  vehicle's energy model came from observed flight; it was read as saying every
+  phase did. With the reference mission, real traces, and
+  `hover_power_w`/`descent_power_w` edited down to 1 W, the run printed
+  `Status: GO` with no warnings at all and 9.93 Wh against an honest 24.92 Wh.
+  The estimator now derives the coefficients each mission actually bills
+  against and raises the waivable `ENERGY_MODEL_PARTIALLY_CALIBRATED`, naming
+  each one and the value the vehicle file declares for it. The bundled profile
+  cannot fit `descent_power_w` from the example trace, so the reference mission
+  acknowledges the code rather than the threshold being kept wide enough to
+  keep the example green.
+- **`batch` and `scenario` dropped the non-waivable floor under
+  `--engineering-only`.** `estimate` exited 10 on a mission carrying
+  `GEOFENCE_ZERO_ZONES`; `batch` exited 0 and called it feasible, against a
+  contract `docs/cli.md` states twice. The floor now lives in one place all
+  three commands share.
+- **The wind grid's below-floor altitude clamp was unbounded.** A forecast
+  covering 3000-5000 m AMSL answered every query for a route at 12-132 m and
+  reported a clean GO. The clamp survives for 180 m below the lowest band —
+  derived from the fetcher's own contract, a 10 m axis floor above the highest
+  ground plus its 170 m relief limit — and fails closed beyond it.
+- `OBSTACLE_KEEP_OUT_NOT_CONFIGURED` joins the non-waivable set, which now
+  holds nine. Every loaded obstacle having zero width with no clearance
+  configured is the same "configured but consulted nothing" state as the four
+  zero/coverage codes, and the file declaring the clearance is the file that
+  would waive it.
+- Geofence altitude bounds must lie between -500 m and 18 300 m AMSL. Rejecting
+  `NaN` left the finite sentinels — `999999`, `FL999`, a ft/m mix-up — which
+  disarm a zone at every altitude exactly as `NaN` did.
+- `batch --engineering-only --format summary --output-dir` printed opposite
+  verdicts on stdout and in the per-run file, and `--engineering-only` printed
+  `FEASIBLE` beside exit 10.
+- Refusing a `BVLOS_SIM_TOOL_VERSION` override no longer raises under
+  `-W error`, which crashed the CLI with an exit code outside the documented
+  set purely because of a stale environment variable.
 
 - **Calibration provenance was self-asserted, and either path cleared the
   warning that blocks a `GO`.** Adding one line — `calibration_status:

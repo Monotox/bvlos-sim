@@ -35,6 +35,7 @@ _COUNT_WORDS = {
     6: "Six",
     7: "Seven",
     8: "Eight",
+    9: "Nine",
 }
 
 

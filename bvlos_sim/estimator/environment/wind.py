@@ -107,6 +107,31 @@ def _validated_grid_values(
 # it by a floating-point ulp.
 _AXIS_BOUND_TOLERANCE = 1e-9
 
+# How far below ``altitude_m[0]`` a query may still be answered by clamping to
+# the lowest band, before the grid is treated as not covering the query at all.
+#
+# Derived from the wind-grid contract this tool writes and reads, not chosen for
+# roundness. ``fetch_wind.py`` builds a grid from Open-Meteo's 10/80/120/180 m
+# levels, which are heights above ground at each sampled location, and projects
+# them onto the one shared AMSL axis ``wind-grid.v1`` allows:
+#
+#   * the axis floor is ``max(elevation) + 10`` — the lowest level every
+#     location covers — so it sits at most 10 m above the *highest* ground in
+#     the box;
+#   * the fetch is refused outright when the box holds 170 m or more of relief,
+#     because below that there is no AMSL interval every 10-180 m AGL profile
+#     covers.
+#
+# So the deepest a legitimate ground state inside the box can sit beneath the
+# axis floor is 10 + 170 = 180 m, and that is also the top of the AGL level
+# stack these products publish, so a hand-written grid whose lowest band is the
+# deepest such level is still admitted. Below that the gap is no longer "the
+# forecast's lowest band is a height above ground": it is a grid fetched for
+# different terrain, in different units, or for a different flight level, and
+# clamping it answered a route at 12-132 m AMSL with 3000 m wind and reported
+# ``Warnings NONE`` with ``verdict: go``.
+_ALTITUDE_BELOW_FLOOR_TOLERANCE_M = 180.0
+
 
 class WindCoverageUnavailable(Exception):
     """A wind query fell outside the grid's own declared extent.
@@ -140,14 +165,19 @@ def _interp_index(
     name: str,
     strict_below: bool = False,
     strict_above: bool = False,
+    below_tolerance: float = 0.0,
 ) -> tuple[int, float]:
     """Return (lower_index, fraction) for linear interpolation along a sorted axis.
 
     Out-of-range handling is per axis. Where the caller asks for strictness the
     query raises :class:`WindCoverageUnavailable` rather than extrapolating from
     the edge cell; otherwise the historical clamp applies.
+
+    ``below_tolerance`` widens the lower bound by a fixed, documented distance
+    that is still answered by clamping to the first band. It is a bounded
+    allowance, not an escape: past it the axis fails closed like any other.
     """
-    if strict_below and value < axis[0] - _AXIS_BOUND_TOLERANCE:
+    if strict_below and value < axis[0] - below_tolerance - _AXIS_BOUND_TOLERANCE:
         raise WindCoverageUnavailable(
             axis=name, value=value, lower=axis[0], upper=axis[-1]
         )
@@ -349,8 +379,10 @@ class SpatiotemporalWindProvider:
 
     Coverage is enforced per axis. A query outside `time_s`, `lat` or `lon`, or
     above the top of `altitude_m`, raises :class:`WindCoverageUnavailable`;
-    below the bottom of `altitude_m` it still clamps, because a forecast's
-    lowest band sits above ground level and every mission starts underneath it.
+    below the bottom of `altitude_m` it clamps for
+    `_ALTITUDE_BELOW_FLOOR_TOLERANCE_M`, because a forecast's lowest band sits
+    above ground level and every mission starts underneath it, and fails closed
+    past that.
     """
 
     provider_id = "spatiotemporal_grid"
@@ -416,13 +448,21 @@ class SpatiotemporalWindProvider:
             strict_below=True,
             strict_above=True,
         )
-        # Clamped below, strict above. A forecast's lowest band is a height
-        # above ground, so takeoff, landing and every ground state sit at or
-        # under altitude_m[0] by construction: failing closed there would
-        # reject every mission that leaves the ground. Above the top of the
-        # grid is genuine extrapolation with nothing to justify it.
+        # Clamped below within a bounded tolerance, strict above. A forecast's
+        # lowest band is a height above ground, so takeoff, landing and every
+        # ground state sit at or under altitude_m[0] by construction: failing
+        # closed there would reject every mission that leaves the ground. That
+        # justification bounds the clamp as well as motivating it — see
+        # _ALTITUDE_BELOW_FLOOR_TOLERANCE_M — and beyond it the grid is not this
+        # route's forecast at all. Above the top of the grid is genuine
+        # extrapolation with nothing to justify it.
         ia0, ta = _interp_index(
-            self._altitude_m, altitude_amsl_m, name="altitude_m", strict_above=True
+            self._altitude_m,
+            altitude_amsl_m,
+            name="altitude_m",
+            strict_below=True,
+            below_tolerance=_ALTITUDE_BELOW_FLOOR_TOLERANCE_M,
+            strict_above=True,
         )
         ilat0, tlat = _interp_index(
             self._lat, lat, name="lat", strict_below=True, strict_above=True

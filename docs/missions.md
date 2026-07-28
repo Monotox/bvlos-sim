@@ -63,7 +63,7 @@ command — run `bvlos-sim migrate mission.yaml --dry-run` first.
 
 ```yaml
 constraints:
-  accepted_warning_codes: [GEOFENCE_EVALUATED_2D_ONLY]   # reviewed and accepted
+  accepted_warning_codes: [ENERGY_MODEL_PARTIALLY_CALIBRATED, GEOFENCE_EVALUATED_2D_ONLY]
   min_landing_reserve_percent: 25.0   # % of battery that must survive landing
   require_rth_reserve: true           # hard per-leg return-to-home reserve gate
   max_wind_mps: 12.0                  # sustained-wind limit at every path sample
@@ -92,7 +92,7 @@ no longer force `NO-GO`. Unlisted warnings keep blocking. Because the
 acceptance lives in the mission file, it is versioned and reviewed with the
 mission, not slipped in on a command line.
 
-!!! warning "Eight codes cannot be accepted"
+!!! warning "Nine codes cannot be accepted"
 
     `MAX_WIND_EXCEEDED` and `RESERVE_BELOW_FAILSAFE_ABORT_THRESHOLD` report that
     a limit the **vehicle profile itself declares** was exceeded, and
@@ -102,8 +102,10 @@ mission, not slipped in on a command line.
     `sora.ground_risk_footprint` fails its invariants. `GEOFENCE_ZERO_ZONES`,
     `GEOFENCE_COVERAGE_MISSING`, `OBSTACLE_ZERO_FEATURES` and
     `OBSTACLE_COVERAGE_MISSING` report that a gated evidence category was
-    configured but consulted nothing, which is missing evidence rather than a
-    modeling caveat. Listing any of the eight
+    configured but consulted nothing, and `OBSTACLE_KEEP_OUT_NOT_CONFIGURED`
+    reports that every loaded obstacle has zero width with no clearance
+    configured, so only an exact overflight could register. All are missing
+    evidence rather than a modeling caveat. Listing any of the nine
     is a schema error, because a mission file must not be able to sign off the
     aircraft's own envelope or waive the check on evidence it declares itself.
     Fix the mission or correct the vehicle profile instead.
@@ -625,7 +627,7 @@ GRB was fed back through Step 2; Annex E compliance is always
 
 Input schemas (`mission.v7`, `vehicle.v6`, `scenario.v1`, `uncertainty.v2`,
 `stochastic.v2`, `batch.v1`, the GeoJSON asset schemas, `population-grid.v2`)
-and output envelopes (`estimator-envelope.v10`, `scenario-report.v3`, and the
+and output envelopes (`estimator-envelope.v11`, `scenario-report.v4`, and the
 rest printed by [`schema-versions`](cli.md#schema-versions)) are stable public
 contracts. Within a published version, fields are not removed or renamed, enum
 and exit-code meanings do not change, and canonical JSON rendering stays

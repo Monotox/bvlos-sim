@@ -117,7 +117,7 @@ uv run bvlos-sim estimate \
 
 Formats:
 
-- `json` — canonical `estimator-envelope.v10`: provenance, diagnostics, route
+- `json` — canonical `estimator-envelope.v11`: provenance, diagnostics, route
   legs, totals, energy/geofence/landing-zone/resource/link/obstacle/weather/
   ground-risk blocks, RTH reserve timeline, and `operational_readiness`.
 - `markdown` — human-readable report of the same result.
@@ -152,7 +152,7 @@ unavailable) and machine-readable assertions over the resulting estimate.
 
 **Usage:** `bvlos-sim scenario SCENARIO [--format FMT] [--output PATH]`
 
-Formats: `json` (`scenario-report.v3`), `markdown`, `summary`, `checklist`,
+Formats: `json` (`scenario-report.v4`), `markdown`, `summary`, `checklist`,
 `profile`, `geojson`, `kml`. Also accepts `--engineering-only`, and takes
 `--calibration` with one `--calibration-traces` flag per source trace.
 
@@ -208,7 +208,7 @@ when any estimate run is infeasible/NO-GO or any scenario run fails; propagate
 runs are diagnostic and never exit `10`.
 
 `--output-dir` writes one file per run id, in that run type's envelope
-(`estimator-envelope.v10`, `scenario-report.v3`, or `stochastic-envelope.v2`).
+(`estimator-envelope.v11`, `scenario-report.v4`, or `stochastic-envelope.v2`).
 `--format` selects `json`, `markdown`, or `summary` for any run type; the
 route-shaped formats `geojson`, `kml`, `checklist`, and `profile` are
 estimate-only.
@@ -548,7 +548,7 @@ Most can be accepted per mission via `constraints.accepted_warning_codes` (see
 [Missions and vehicles](missions.md#constraints)): acknowledged codes stay in
 every artifact but stop blocking `GO`; any unlisted warning still blocks.
 
-Eight cannot. `MAX_WIND_EXCEEDED` and `RESERVE_BELOW_FAILSAFE_ABORT_THRESHOLD`
+Nine cannot. `MAX_WIND_EXCEEDED` and `RESERVE_BELOW_FAILSAFE_ABORT_THRESHOLD`
 report that a limit the vehicle profile itself declares was exceeded, and
 `VEHICLE_WIND_ENVELOPE_UNDECLARED` reports that the wind limit is absent, so
 the same envelope cannot be checked at all;
@@ -556,7 +556,9 @@ the same envelope cannot be checked at all;
 declares fails its own invariants. `GEOFENCE_ZERO_ZONES`,
 `GEOFENCE_COVERAGE_MISSING`, `OBSTACLE_ZERO_FEATURES` and
 `OBSTACLE_COVERAGE_MISSING` report that a gated evidence category was
-configured but consulted nothing — an empty collection, or one whose features
+configured but consulted nothing, and `OBSTACLE_KEEP_OUT_NOT_CONFIGURED` says
+the same a third way — every loaded obstacle has zero width and no clearance is
+configured, so only an exact overflight could register — an empty collection, or one whose features
 all sit outside the [route relevance envelope](#evidence-relevance), leaves the
 clearance check indistinguishable from one that was never supplied an asset.
 Accepting any of the eight would let the file that supplies the evidence waive
@@ -576,13 +578,14 @@ the check on it. Listing any of them is a schema error rather than a waiver,
 | `GEOFENCE_COVERAGE_MISSING` | **Non-waivable.** Zones were loaded, but none lies inside the [route relevance envelope](#evidence-relevance) — the clearance check evaluated no airspace the mission can reach. |
 | `OBSTACLE_ZERO_FEATURES` | **Non-waivable.** No obstacle was consulted: either the configured file contains zero obstacles, or `min_obstacle_clearance_m` is set with no `assets.obstacles_file` at all. |
 | `OBSTACLE_COVERAGE_MISSING` | **Non-waivable.** Obstacles were loaded, but none lies inside the [route relevance envelope](#evidence-relevance) — the clearance check evaluated no vertical structure the mission can reach. |
-| `OBSTACLE_KEEP_OUT_NOT_CONFIGURED` | Every obstacle has zero radius and uncertainty and `min_obstacle_clearance_m` is unset, so the keep-out volume has no width. |
+| `OBSTACLE_KEEP_OUT_NOT_CONFIGURED` | **Non-waivable.** Every obstacle has zero radius and uncertainty and `min_obstacle_clearance_m` is unset, so the keep-out volume has no width. |
 | `DEPARTURE_TIME_MISSING` | A geofence has a time window but the mission has no `departure_time`; the zone is treated as always active. |
 | `DIVERT_ENERGY_TAS_ONLY` | A scenario divert estimate used TAS without wind correction. |
 | `POPULATION_DENSITY_DIMENSION_MISSING` | Population grid present but the vehicle omits `characteristic_dimension_m`; iGRC cannot be computed. |
 | `GUST_DATA_UNAVAILABLE` | `max_gust_mps` is set but no provider supplies gust data. |
 | `ENERGY_MODEL_UNCALIBRATED` | Energy coefficients have no matching runtime refit proof. This includes an absent/`placeholder_values` status and a serialized `log_calibrated` + `energy_calibration` claim loaded without the source traces. Supply a fitted profile with `--calibration` and every source trace with repeatable `--calibration-traces`. Declaring `manufacturer_derived` instead raises the separate waivable `ENERGY_MODEL_CALIBRATION_SELF_DECLARED`. |
 | `HOVER_POWER_USED_AS_DESCENT_POWER` | A hover-capable vehicle omits `vehicle.energy.descent_power_w`, so powered descent is billed at `hover_power_w`. The substitution is conservative — a VTOL descends on its lift rotors, not on a wing — but the figure is unmeasured. Declare `descent_power_w`. |
+| `ENERGY_MODEL_PARTIALLY_CALIBRATED` | The calibration profile was verified against its source traces, but it does not fit an energy coefficient this mission bills energy against — the message names which. Those phases are still costed at whatever the vehicle file declares. Fit a profile from a trace covering the missing phase, or accept the code to record that judgement. |
 | `ENERGY_MODEL_CALIBRATION_SELF_DECLARED` | `vehicle.calibration_status` is `manufacturer_derived`: an operator attestation that the power coefficients come from published data, which nothing in the run checks against observed flight. Accept the code to put the attestation on record, or fit a profile with [`calibrate`](#calibrate), pass it with `--calibration`, and supply every source trace with `--calibration-traces`. |
 | `ENERGY_REFERENCE_CONDITIONS_MISSING` | The vehicle declares `operating_mass_kg` without `reference_mass_kg` (or a reference density), so mass/density scaling is inert. |
 | `ROUTE_ACTIONS_AFTER_RTL` | Route items after an RTL are estimated but unreachable. |

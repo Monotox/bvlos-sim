@@ -3,7 +3,7 @@
 - Scenario: `pipeline-failed-v1`
 - Status: `failed`
 - Assertions: 2 passed, 1 failed, 0 skipped, 1 unsupported
-- Envelope schema: `scenario-report.v3`
+- Envelope schema: `scenario-report.v4`
 - Tool version: `0.0.0-test`
 
 ## Assertion Results

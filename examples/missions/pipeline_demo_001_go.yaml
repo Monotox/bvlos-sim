@@ -39,6 +39,20 @@ constraints:
   min_distance_to_landing_zone_m: 2500.0
   min_obstacle_clearance_m: 25.0
   min_terrain_clearance_m: 30.0
+  # The shipped calibration fits cruise_power_w and climb_power_w from the
+  # example trace and reports descent_power_w as unfittable: no descent or
+  # landing record in it carries both battery current and voltage. This route's
+  # RTL descends 120 m and the RTH reserve gate descends onto home, so the
+  # descent is billed against the vehicle file's declared 900 W rather than a
+  # measured number, and ENERGY_MODEL_PARTIALLY_CALIBRATED says so.
+  #
+  # Acknowledging it is the honest way to a GO here, and it is what the waiver
+  # is for: the gap is named, bounded to one phase, and on the record. The
+  # alternative — inventing descent data, or widening what counts as calibrated
+  # until this example goes quiet — is how the warning stopped meaning anything
+  # the first time. Delete this line and the mission is NO-GO again.
+  accepted_warning_codes:
+    - ENERGY_MODEL_PARTIALLY_CALIBRATED
 
 assets:
   geofences_file: ../../data/geofences/demo.geojson

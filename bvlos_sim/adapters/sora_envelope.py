@@ -11,7 +11,7 @@ from bvlos_sim.adapters.io import InputDocument
 from bvlos_sim.adapters.version import tool_version
 from bvlos_sim.schemas.sora import SORA_ASSESSMENT_SCHEMA_VERSION, SoraAssessment
 
-SORA_ENVELOPE_SCHEMA_VERSION = "sora-envelope.v3"
+SORA_ENVELOPE_SCHEMA_VERSION = "sora-envelope.v4"
 VEHICLE_SCHEMA_VERSION = "vehicle.v6"
 
 
@@ -25,9 +25,9 @@ class SoraProvenance(BaseModel):
 class SoraResultEnvelope(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    schema_version: Literal["sora-envelope.v3"]
+    schema_version: Literal["sora-envelope.v4"]
     tool_version: str
-    sora_schema_version: Literal["sora-assessment.v3"]
+    sora_schema_version: Literal["sora-assessment.v4"]
     mission_schema_version: Literal["mission.v7"]
     vehicle_schema_version: Literal["vehicle.v6"]
     determinism_metadata: DeterminismMetadata

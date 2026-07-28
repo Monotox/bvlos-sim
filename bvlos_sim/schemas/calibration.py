@@ -17,6 +17,12 @@ requires at least ``cruise_power_w`` because every moving mission uses it or
 falls back to it. A profile carrying kinematics alone is still useful, but it
 leaves the energy model uncalibrated and must not clear that warning — see
 ``bvlos_sim.adapters.calibration.apply``.
+
+Clearing that warning is not the same as covering a mission. ``cruise_power_w``
+is the floor for any credit at all; whether the fit covers the phases a
+particular mission bills against is a second, per-mission question, answered by
+``energy_calibration_coverage_gap`` and reported as
+``ENERGY_MODEL_PARTIALLY_CALIBRATED``.
 """
 
 from __future__ import annotations
@@ -81,29 +87,37 @@ ENERGY_PARAMETER_NAMES = frozenset(
 )
 
 #: Energy coefficients a profile must carry before it may claim the vehicle's
-#: energy model was fitted. ``cruise_power_w`` is the only one the estimator
-#: needs on every mission: ``execution.energy._validate_energy_model`` fails the
-#: run outright when it is missing, and every phase resolver that has no
-#: coefficient of its own falls back to it. Fitting some other phase and leaving
-#: cruise on a placeholder answers the warning for no mission that moves.
+#: energy model was fitted at all. ``cruise_power_w`` is the only one the
+#: estimator needs on every mission: ``execution.energy._validate_energy_model``
+#: fails the run outright when it is missing, and every phase resolver that has
+#: no coefficient of its own falls back to it. Fitting some other phase and
+#: leaving cruise on a placeholder answers the warning for no mission that moves.
 #:
-#: Two wider rules were measured against the shipped reference mission first,
-#: both on the calibrated vehicle, and both rejected:
+#: This threshold is deliberately *not* the coverage rule. A wider one —
+#: *every declared energy coefficient* — was rejected and stays rejected: the
+#: reference vehicle declares a placeholder ``hover_power_w`` the reference
+#: profile's own notes report as unfittable, and no mission that never hovers is
+#: made any less trustworthy by that. A coefficient nothing bills against is not
+#: evidence anyone is missing.
 #:
-#: * *every declared energy coefficient* — the reference vehicle declares a
-#:   placeholder ``hover_power_w`` that the reference profile's own notes report
-#:   as unfittable, so no shipped input could satisfy it.
-#: * *every energy coefficient the mission consumes* — perturbing each
-#:   post-calibration coefficient in turn and diffing the whole result envelope
-#:   shows the reference mission consumes ``cruise_power_w``, ``climb_power_w``
-#:   **and** ``descent_power_w``: its RTL leg descends 120 m and the vehicle
-#:   declares ``descent_power_w`` explicitly, so that descent is billed against a
-#:   placeholder the shipped profile does not fit. The rule would put the
-#:   reference GO out of reach of the shipped calibration.
+#: The rule that *was* wrong here is what this set used to be asked to carry on
+#: its own. Fitting cruise alone stamped the vehicle ``log_calibrated`` and
+#: silenced ``ENERGY_MODEL_UNCALIBRATED`` for every other coefficient, including
+#: ones the mission bills real energy against and no trace ever touched. Measured
+#: on the shipped reference mission and vehicle, with ``hover_power_w`` and
+#: ``descent_power_w`` edited down to 1.0 W and the genuine fitted cruise and
+#: real traces supplied: ``verdict: go``, ``warnings: []``, 9.93 Wh against the
+#: honest profile's 24.92 Wh — a 60% understatement with nothing on the record.
+#: The earlier note calling that "a known gap, not an oversight" was reasoning
+#: backwards from the shipped example staying green.
 #:
-#: So partial coverage still clears the warning, and a mission whose energy leans
-#: on an unfitted phase is not distinguished from one whose energy does not.
-#: That is a known gap, not an oversight.
+#: Coverage is a per-mission question, so it is answered per mission rather than
+#: by widening this set: ``energy_calibration_coverage_gap`` compares the fit
+#: against the coefficients a specific mission actually consumes, and the
+#: shortfall raises the waivable ``ENERGY_MODEL_PARTIALLY_CALIBRATED``. The
+#: reference GO does consume ``descent_power_w``, which the shipped profile does
+#: not fit, so it now reaches GO only by acknowledging that code — which is the
+#: honest outcome, not a reason to move the threshold.
 REQUIRED_ENERGY_CALIBRATION_PARAMETERS = frozenset(
     {CalibratedParameterName.CRUISE_POWER_W}
 )
@@ -136,11 +150,42 @@ def energy_calibration_gap(
 ) -> list[CalibratedParameterName]:
     """Return the required energy coefficients ``fitted`` does not cover.
 
-    Empty means the fit answers ``ENERGY_MODEL_UNCALIBRATED``. See
-    ``REQUIRED_ENERGY_CALIBRATION_PARAMETERS`` for what the rule covers and what
-    it deliberately does not.
+    Empty means the fit clears ``ENERGY_MODEL_UNCALIBRATED``: the energy model
+    was fitted from observed flight. It does not mean the fit covers the mission
+    at hand — see ``energy_calibration_coverage_gap`` for that question.
     """
     return sorted(REQUIRED_ENERGY_CALIBRATION_PARAMETERS - set(fitted))
+
+
+def energy_calibration_coverage_gap(
+    fitted: Collection[CalibratedParameterName],
+    consumed: Collection[CalibratedParameterName],
+) -> list[CalibratedParameterName]:
+    """Return the energy coefficients ``consumed`` bills against but ``fitted`` misses.
+
+    ``consumed`` is the set of coefficients one specific mission's energy figures
+    actually depend on, derived by the estimator from the phases it resolved —
+    not from the vehicle file, which declares coefficients no route need touch.
+    Empty means every phase this mission bills energy against rests on a fitted
+    number. Non-empty names exactly the coefficients that do not, and raises
+    ``ENERGY_MODEL_PARTIALLY_CALIBRATED``.
+
+    That code is waivable on purpose. An unfitted coefficient a mission consumes
+    is a real gap in the evidence, but it is a gap an operator can look at, judge
+    against the flying they are about to do, and accept on the record — unlike
+    the codes in ``NON_WAIVABLE_WARNING_CODES``, where the file doing the waiving
+    would be the file that supplied the evidence being waived. Refusing outright
+    would also make a partly-fitted profile worth less than no profile at all,
+    which is the wrong incentive: it would push operators back to
+    ``manufacturer_derived``, where nothing is fitted and one line clears the way.
+
+    Non-energy names in either argument are ignored rather than rejected: the
+    fitter emits kinematic parameters alongside the energy ones and they answer a
+    different question.
+    """
+    return sorted(
+        (set(consumed) & ENERGY_PARAMETER_NAMES) - (set(fitted) & ENERGY_PARAMETER_NAMES)
+    )
 
 
 class CalibratedParameter(BaseModel):
@@ -495,6 +540,7 @@ __all__ = [
     "CalibrationSourceTrace",
     "EnergyCalibrationEvidence",
     "VerifiedCalibration",
+    "energy_calibration_coverage_gap",
     "energy_calibration_gap",
     "parameter_section",
 ]

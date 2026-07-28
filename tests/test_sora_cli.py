@@ -216,8 +216,8 @@ def test_sora_json_envelope_contains_sail(tmp_path: Path) -> None:
 
     assert result.exit_code == int(CliExitCode.SUCCESS)
     payload = json.loads(result.stdout)
-    assert payload["schema_version"] == "sora-envelope.v3"
-    assert payload["sora_schema_version"] == "sora-assessment.v3"
+    assert payload["schema_version"] == "sora-envelope.v4"
+    assert payload["sora_schema_version"] == "sora-assessment.v4"
     assessment = payload["result"]
     assert assessment["intrinsic_grc"] == 3
     assert assessment["final_grc"] == 3

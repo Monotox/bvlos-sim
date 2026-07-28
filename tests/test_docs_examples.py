@@ -589,7 +589,9 @@ def test_getting_started_step_4_go_block_is_current(getting_started: str) -> Non
     )
     assert result.exit_code == 0, result.output
     assert "Status: GO" in result.stdout, result.stdout
-    assert "Warnings                  NONE" in result.stdout, result.stdout
+    assert (
+            "Acknowledged warnings     1      ENERGY_MODEL_PARTIALLY_CALIBRATED"
+        ) in result.stdout, result.stdout
 
     line = _energy_line(result.stdout)
     assert line in getting_started, (

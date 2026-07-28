@@ -53,6 +53,7 @@ from bvlos_sim.adapters.scenario_envelope import (
     scenario_readiness,
 )
 from bvlos_sim.adapters.scenario_io import load_scenario
+from bvlos_sim.adapters.summary import readiness_is_acceptable
 from bvlos_sim.estimator import (
     GeofenceZone,
     LandingZone,
@@ -182,7 +183,16 @@ def _scenario_exit_code_for_result(
     if result.status == ScenarioStatus.PASSED:
         # Grade on the same readiness the envelope publishes: the estimate alone
         # does not know whether the scenario's own assertions were evaluated.
-        if not engineering_only and not scenario_readiness(result).is_go:
+        #
+        # --engineering-only relaxes that readiness to the floor estimate
+        # applies (see summary.engineering_only_blockers), not past it.
+        # Bypassing it entirely exited 0 both on a mission carrying a
+        # non-waivable warning code and on one whose energy and RTH checks had
+        # already failed — the same inputs estimate --engineering-only exits 10
+        # for, which made the flag a way to launder a NO-GO through a scenario.
+        if not readiness_is_acceptable(
+            scenario_readiness(result), engineering_only=engineering_only
+        ):
             return cli.ScenarioExitCode.FAILED
         return cli.ScenarioExitCode.PASSED
     return cli.ScenarioExitCode.FAILED
@@ -295,8 +305,9 @@ def scenario(
         "--engineering-only",
         help=(
             "Return success for a computationally passing scenario even when "
-            "operational evidence is missing. Default behavior is fail-closed "
-            "GO/NO-GO evaluation for every output format."
+            "operational evidence is missing. A check that ran and failed, and "
+            "any non-waivable warning code, still exit FAILED. Default behavior "
+            "is fail-closed GO/NO-GO evaluation for every output format."
         ),
     ),
     calibration: Path | None = typer.Option(

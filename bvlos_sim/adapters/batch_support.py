@@ -10,7 +10,10 @@ from rich import box
 from rich.console import Console
 from rich.table import Table
 
-from bvlos_sim.adapters.summary import operational_status_label
+from bvlos_sim.adapters.summary import (
+    operational_status_label,
+    readiness_is_acceptable,
+)
 from bvlos_sim.adapters.cli_support import (
     MissionAssetBundle,
     _build_scenario_result_envelope,
@@ -276,7 +279,15 @@ def _scenario_status_label(
         # Without this a batch grades only whether an assertion actively
         # failed, so a mission the estimator calls INFEASIBLE still reads
         # PASSED and the batch exits 0.
-        if not engineering_only and not scenario_readiness(result).is_go:
+        #
+        # --engineering-only relaxes that to the same floor estimate applies:
+        # missing evidence is forgiven, a check that ran and failed and a
+        # non-waivable warning code are not. Skipping the readiness entirely
+        # let the flag pass a scenario over a mission whose energy check had
+        # already failed.
+        if not readiness_is_acceptable(
+            scenario_readiness(result), engineering_only=engineering_only
+        ):
             return "FAILED"
         return "PASSED"
     if result.status == ScenarioStatus.FAILED:

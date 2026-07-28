@@ -95,6 +95,7 @@ class WarningCode(StrEnum):
     GUST_DATA_UNAVAILABLE = "GUST_DATA_UNAVAILABLE"
     ENERGY_MODEL_UNCALIBRATED = "ENERGY_MODEL_UNCALIBRATED"
     ENERGY_MODEL_CALIBRATION_SELF_DECLARED = "ENERGY_MODEL_CALIBRATION_SELF_DECLARED"
+    ENERGY_MODEL_PARTIALLY_CALIBRATED = "ENERGY_MODEL_PARTIALLY_CALIBRATED"
     HOVER_POWER_USED_AS_DESCENT_POWER = "HOVER_POWER_USED_AS_DESCENT_POWER"
     GROUND_RISK_FOOTPRINT_INVALID = "GROUND_RISK_FOOTPRINT_INVALID"
     VEHICLE_WIND_ENVELOPE_UNDECLARED = "VEHICLE_WIND_ENVELOPE_UNDECLARED"
@@ -113,6 +114,10 @@ class WarningCode(StrEnum):
 # one whose features all sit outside the route relevance envelope, means the
 # clearance check evaluated nothing — a result indistinguishable from supplying
 # no asset, which is missing evidence rather than a modeling caveat.
+# OBSTACLE_KEEP_OUT_NOT_CONFIGURED is the same statement made a third way:
+# every loaded obstacle has zero width and no clearance is configured, so only
+# an exact overflight could ever register. The check ran and consulted nothing,
+# and the mission file declaring the clearance is the file that would waive it.
 NON_WAIVABLE_WARNING_CODES = frozenset(
     {
         WarningCode.MAX_WIND_EXCEEDED.value,
@@ -123,6 +128,7 @@ NON_WAIVABLE_WARNING_CODES = frozenset(
         WarningCode.GEOFENCE_COVERAGE_MISSING.value,
         WarningCode.OBSTACLE_ZERO_FEATURES.value,
         WarningCode.OBSTACLE_COVERAGE_MISSING.value,
+        WarningCode.OBSTACLE_KEEP_OUT_NOT_CONFIGURED.value,
     }
 )
 

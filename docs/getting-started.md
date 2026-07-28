@@ -169,7 +169,8 @@ uv run bvlos-sim estimate \
 ✓ RTH feasibility           PASS   selected external resource covers RTH peak power
   Ground risk class         INFO   mission iGRC 3
   Departure time            INFO   2026-07-21T12:00:00Z
-  Warnings                  NONE
+  Warnings                  1      ENERGY_MODEL_PARTIALLY_CALIBRATED
+  Acknowledged warnings     1      ENERGY_MODEL_PARTIALLY_CALIBRATED
 
 Status: GO
 ```

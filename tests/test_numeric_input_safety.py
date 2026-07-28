@@ -167,6 +167,79 @@ def test_geofence_zone_model_rejects_nonfinite_bounds(bound: float) -> None:
         )
 
 
+def _zone_payload(**bounds: float) -> dict:
+    return {
+        "id": "zone",
+        "kind": "forbidden",
+        "geometry": {
+            "polygons": [
+                {
+                    "exterior": [
+                        {"lat": 52.0, "lon": 4.0},
+                        {"lat": 52.0, "lon": 4.01},
+                        {"lat": 52.01, "lon": 4.01},
+                        {"lat": 52.0, "lon": 4.0},
+                    ]
+                }
+            ]
+        },
+        **bounds,
+    }
+
+
+@pytest.mark.parametrize(
+    ("bounds", "offender"),
+    [
+        ({"floor_m": 999999.0}, "floor_m"),
+        ({"floor_m": 45000.0}, "floor_m"),
+        ({"ceiling_m": 99900.0}, "ceiling_m"),
+        ({"floor_m": -9999.0, "ceiling_m": 300.0}, "floor_m"),
+    ],
+)
+def test_geofence_rejects_finite_but_implausible_altitude_bounds(
+    bounds: dict[str, float], offender: str
+) -> None:
+    """Finite was necessary and not sufficient; the range closes the same hole.
+
+    A forbidden zone directly over the route with ``floor_m: 999999`` — the
+    "unlimited" sentinel AIXM and openAIP records carry, and the shape a ft/m
+    mix-up takes — read as inactive at every altitude, exactly as a NaN bound
+    once did: the mission came back FEASIBLE with zero warnings and a GO
+    checklist. ``45000`` is FL450 recorded in feet and read as metres;
+    ``99900`` is FL999, the other common "unlimited" encoding.
+    """
+    with pytest.raises(ValidationError, match=offender):
+        GeofenceZone.model_validate(_zone_payload(**bounds))
+
+
+@pytest.mark.parametrize(
+    "bounds",
+    [
+        {"floor_m": 0.0, "ceiling_m": 300.0},
+        # The lowest exposed land on Earth, and FL600 — the range's own edges.
+        {"floor_m": -430.0, "ceiling_m": 120.0},
+        {"floor_m": 3000.0, "ceiling_m": 18288.0},
+    ],
+)
+def test_geofence_accepts_the_altitudes_a_real_zone_declares(
+    bounds: dict[str, float],
+) -> None:
+    """The bound must not reject airspace this tool exists to represent."""
+    zone = GeofenceZone.model_validate(_zone_payload(**bounds))
+
+    assert zone.floor_m == bounds["floor_m"]
+    assert zone.ceiling_m == bounds["ceiling_m"]
+
+
+def test_geofence_geojson_refuses_a_sentinel_ceiling(tmp_path: Path) -> None:
+    """The adapter surfaces it as a load error, like every other schema failure."""
+    path = tmp_path / "geofences.geojson"
+    path.write_text(json.dumps(_geofence_feature(999999.0)), encoding="utf-8")
+
+    with pytest.raises(GeofenceLoadError, match="schema validation"):
+        load_geofences(path)
+
+
 @pytest.mark.parametrize("suffix", [".yaml", ".json"])
 def test_deeply_nested_documents_are_rejected_before_they_crash(
     tmp_path: Path,

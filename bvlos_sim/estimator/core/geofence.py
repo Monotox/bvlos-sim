@@ -60,6 +60,31 @@ class GeofenceRecurrence(StrEnum):
     WEEKDAYS = "weekdays"
 
 
+# Plausible range for an AMSL geofence altitude bound, in metres.
+#
+# A finite bound needs a range for the same reason a NaN one needed rejecting:
+# outside it the number does not describe an altitude, and a zone whose floor no
+# aircraft can reach is disarmed exactly as thoroughly as one whose comparisons
+# all return False. `floor_m: 999999` — the "unlimited" sentinel AIXM and
+# openAIP records carry, and the shape a ft/m mix-up takes — put a forbidden
+# zone directly over a route and the mission came back FEASIBLE with zero
+# warnings.
+#
+# The ceiling is FL600, 60 000 ft = 18 288 m, the top of ICAO/EASA controlled
+# airspace and the highest altitude distinction this tool itself draws:
+# `mission.airspace.entirely_above_flight_level_600` is the only field that
+# looks higher, and it is a boolean about the whole operation rather than a zone
+# bound. Rounded up to 18 300 m so a zone converted from exactly FL600 is
+# comfortably inside. Every "unlimited" encoding in use — 999999, FL999
+# (30 449 m), 100000 — sits above it and is refused as the non-altitude it is.
+#
+# The floor is -500 m, below the lowest exposed land on Earth (the Dead Sea
+# shore, about -430 m AMSL), so every real terrain-referenced bound survives
+# while a negative sentinel does not.
+GEOFENCE_ALTITUDE_MIN_M = -500.0
+GEOFENCE_ALTITUDE_MAX_M = 18_300.0
+
+
 class GeofenceZone(BaseModel):
     """A named static geofence zone."""
 
@@ -108,9 +133,26 @@ class GeofenceZone(BaseModel):
         # every comparison against NaN is False, so a non-finite bound would
         # both survive validation and read as inactive at every altitude,
         # silently disarming the zone instead of blocking the route.
+        #
+        # Finite is necessary and not sufficient. A finite bound outside the
+        # altitudes an aircraft can occupy disarms the zone the same way, and
+        # arrives the same way too — as a source's "unlimited" sentinel or a
+        # unit mix-up — so the range is checked here as well, before the
+        # ordering rule that a disarmed pair would also satisfy.
         for name, bound in (("floor_m", self.floor_m), ("ceiling_m", self.ceiling_m)):
-            if bound is not None and not isfinite(bound):
+            if bound is None:
+                continue
+            if not isfinite(bound):
                 raise ValueError(f"{name} must be finite")
+            if not GEOFENCE_ALTITUDE_MIN_M <= bound <= GEOFENCE_ALTITUDE_MAX_M:
+                raise ValueError(
+                    f"{name} must be between {GEOFENCE_ALTITUDE_MIN_M:g} and "
+                    f"{GEOFENCE_ALTITUDE_MAX_M:g} m AMSL; got {bound:g}. A bound "
+                    "outside the altitudes an aircraft can occupy — an "
+                    "'unlimited' sentinel such as 999999, or a ft/m mix-up — "
+                    "would leave the zone inactive at every altitude instead of "
+                    "blocking the route."
+                )
         if (
             self.floor_m is not None
             and self.ceiling_m is not None
@@ -121,6 +163,8 @@ class GeofenceZone(BaseModel):
 
 
 __all__ = [
+    "GEOFENCE_ALTITUDE_MAX_M",
+    "GEOFENCE_ALTITUDE_MIN_M",
     "GeofenceCoordinate",
     "GeofenceGeometry",
     "GeofencePolygon",

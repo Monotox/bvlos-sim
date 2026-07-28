@@ -23,7 +23,7 @@ from bvlos_sim.schemas.calibration import (
 )
 from bvlos_sim.schemas.mission import MISSION_SCHEMA_VERSION
 
-RESULT_ENVELOPE_SCHEMA_VERSION = "estimator-envelope.v10"
+RESULT_ENVELOPE_SCHEMA_VERSION = "estimator-envelope.v11"
 VEHICLE_SCHEMA_VERSION = "vehicle.v6"
 GEOFENCE_SCHEMA_VERSION = "geofence-geojson.v1"
 LANDING_ZONE_SCHEMA_VERSION = "landing-zone-geojson.v1"
@@ -246,7 +246,7 @@ class DeterminismMetadata(BaseModel):
 class EstimatorResultEnvelope(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    schema_version: Literal["estimator-envelope.v10"]
+    schema_version: Literal["estimator-envelope.v11"]
     tool_version: str
     input_schema_versions: dict[str, str]
     status: EstimateStatus

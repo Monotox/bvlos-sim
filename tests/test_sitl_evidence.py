@@ -211,7 +211,7 @@ def test_sitl_cli_emits_contract_only_evidence_bundle() -> None:
     assert payload["schema_version"] == SITL_EVIDENCE_SCHEMA_VERSION
     assert payload["status"] == "contract_only"
     assert (
-        payload["expected"]["scenario_report"]["schema_version"] == "scenario-report.v3"
+        payload["expected"]["scenario_report"]["schema_version"] == "scenario-report.v4"
     )
     assert payload["simulator"]["metadata"]["live_simulator_started"] is False
 

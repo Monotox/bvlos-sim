@@ -901,7 +901,7 @@ def test_batch_cli_scenario_writes_per_run_envelopes(tmp_path: Path) -> None:
     import json
 
     payload = json.loads((out_dir / "s1.json").read_text(encoding="utf-8"))
-    assert payload["schema_version"] == "scenario-report.v3"
+    assert payload["schema_version"] == "scenario-report.v4"
 
 
 def test_batch_cli_propagate_run_type(tmp_path: Path) -> None:
@@ -1100,3 +1100,165 @@ def test_batch_and_summary_agree_under_engineering_only(tmp_path: Path) -> None:
 
     assert batch.stdout.strip().splitlines()[-1].split(",")[1] == "FEASIBLE"
     assert batch.exit_code == int(CliExitCode.SUCCESS)
+
+
+# ---------------------------------------------------------------------------
+# --engineering-only keeps the non-waivable floor, and one verdict per run
+# ---------------------------------------------------------------------------
+
+
+def _non_waivable_mission(tmp_path: Path) -> tuple[Path, Path]:
+    """A mission raising the non-waivable OBSTACLE_ZERO_FEATURES and nothing else.
+
+    ``min_obstacle_clearance_m`` with no obstacle asset means the clearance
+    check ran and consulted nothing, which the mission schema also refuses to
+    let an operator accept.
+    """
+    import yaml
+
+    from tests.helpers import make_mission_payload, make_vehicle_payload
+
+    mission_payload = make_mission_payload()
+    mission_payload["constraints"]["min_obstacle_clearance_m"] = 25.0
+    mission = tmp_path / "mission.yaml"
+    vehicle = tmp_path / "vehicle.yaml"
+    mission.write_text(yaml.safe_dump(mission_payload), encoding="utf-8")
+    vehicle.write_text(yaml.safe_dump(make_vehicle_payload()), encoding="utf-8")
+    return mission, vehicle
+
+
+def test_batch_engineering_only_still_blocks_a_non_waivable_warning(
+    tmp_path: Path,
+) -> None:
+    """``batch`` dropped the floor ``estimate`` keeps, and exited 0 on a NO-GO.
+
+    ``estimate --engineering-only`` exits 10 for a non-waivable warning code;
+    ``batch --engineering-only`` passed the flag straight through to the status
+    label and reported the very same mission as "1 feasible" with exit 0.
+    ``docs/cli.md`` states in two places that ``--engineering-only`` does not
+    forgive non-waivable warnings, so the two commands disagreeing was a
+    violated written contract, not an undefined corner.
+    """
+    mission, vehicle = _non_waivable_mission(tmp_path)
+    manifest = _write_manifest(
+        tmp_path,
+        'format_version: "batch.v1"\n'
+        f"runs:\n  - {{id: r1, mission: {mission}, vehicle: {vehicle}}}\n",
+    )
+
+    batch = _runner.invoke(
+        app, ["batch", str(manifest), "--format", "csv", "--engineering-only"]
+    )
+    estimate = _runner.invoke(
+        app,
+        [
+            "estimate",
+            str(mission),
+            str(vehicle),
+            "--format",
+            "summary",
+            "--engineering-only",
+        ],
+    )
+
+    assert batch.stdout.strip().splitlines()[-1].split(",")[1] == "INFEASIBLE"
+    assert batch.exit_code == int(CliExitCode.INFEASIBLE)
+    assert batch.exit_code == estimate.exit_code
+
+
+def test_batch_summary_file_and_stdout_report_the_same_verdict(
+    tmp_path: Path,
+) -> None:
+    """One run printed FEASIBLE on the terminal and INFEASIBLE in its own file.
+
+    ``--format summary --output-dir`` renders the run table on stdout with the
+    caller's mode and the per-run file without it, so the two artifacts of a
+    single ``--engineering-only`` invocation contradicted each other — the same
+    renderer/verdict split the shared status label exists to close, reopened
+    one directory over.
+    """
+    out_dir = tmp_path / "out"
+    manifest = _write_manifest(
+        tmp_path,
+        'format_version: "batch.v1"\n'
+        f"runs:\n  - {{id: demo, mission: {_DEMO_MISSION}, vehicle: {_DEMO_VEHICLE}}}\n",
+    )
+
+    result = _runner.invoke(
+        app,
+        [
+            "batch",
+            str(manifest),
+            "--format",
+            "summary",
+            "--output-dir",
+            str(out_dir),
+            "--engineering-only",
+        ],
+    )
+
+    assert result.exit_code == int(CliExitCode.SUCCESS), result.output
+    file_token = (out_dir / "demo.txt").read_text(encoding="utf-8").split()[0]
+    row = next(line for line in result.stdout.splitlines() if line.startswith(" demo"))
+
+    assert file_token == "FEASIBLE"
+    assert row.split()[1] == file_token
+
+
+def test_batch_summary_file_follows_the_gate_without_the_flag(
+    tmp_path: Path,
+) -> None:
+    """Forwarding the mode must not make the fail-closed default report FEASIBLE."""
+    out_dir = tmp_path / "out"
+    manifest = _write_manifest(
+        tmp_path,
+        'format_version: "batch.v1"\n'
+        f"runs:\n  - {{id: demo, mission: {_DEMO_MISSION}, vehicle: {_DEMO_VEHICLE}}}\n",
+    )
+
+    result = _runner.invoke(
+        app,
+        [
+            "batch",
+            str(manifest),
+            "--format",
+            "summary",
+            "--output-dir",
+            str(out_dir),
+        ],
+    )
+
+    assert result.exit_code == int(CliExitCode.INFEASIBLE)
+    assert (out_dir / "demo.txt").read_text(encoding="utf-8").split()[0] == "INFEASIBLE"
+
+
+def test_batch_scenario_engineering_only_still_blocks_a_failed_check(
+    tmp_path: Path,
+) -> None:
+    """A scenario run must lose the same exemptions an estimate run loses."""
+    scenario = tmp_path / "scenario.yaml"
+    scenario.write_text(
+        "schema_version: scenario.v1\n"
+        "scenario_id: hard-estimate-failure\n"
+        f"mission_file: {REPO_ROOT / 'examples/real_world/alpine_infeasible.yaml'}\n"
+        f"vehicle_file: {REPO_ROOT / 'examples/real_world/quadplane_small_battery.yaml'}\n"
+        "events:\n"
+        "  - {event_id: start, kind: observe, trigger: at_mission_start}\n"
+        "assertions:\n"
+        "  - assertion_id: energy-known-infeasible\n"
+        "    kind: field_eq\n"
+        "    field_path: estimate.energy.is_feasible\n"
+        "    expected: false\n",
+        encoding="utf-8",
+    )
+    manifest = _write_manifest(
+        tmp_path,
+        'format_version: "batch.v1"\n'
+        "run_type: scenario\n"
+        f"runs:\n  - {{id: s1, scenario: {scenario}}}\n",
+    )
+
+    result = _runner.invoke(app, ["batch", str(manifest), "--engineering-only"])
+
+    assert result.exit_code == int(CliExitCode.INFEASIBLE), result.output
+    assert "FAILED" in result.stdout

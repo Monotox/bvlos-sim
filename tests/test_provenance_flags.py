@@ -1,6 +1,7 @@
 """Tests for --operator-id/--generated-at provenance flags and --no-clobber."""
 
 import json
+import warnings
 from datetime import datetime
 from pathlib import Path
 
@@ -187,7 +188,7 @@ def test_estimate_no_clobber_allows_new_output_file(tmp_path: Path) -> None:
 
     assert result.exit_code == int(CliExitCode.SUCCESS)
     payload = json.loads(output.read_text(encoding="utf-8"))
-    assert payload["schema_version"] == "estimator-envelope.v10"
+    assert payload["schema_version"] == "estimator-envelope.v11"
 
 
 def test_estimate_overwrites_existing_output_without_no_clobber(
@@ -231,8 +232,17 @@ def test_sitl_no_clobber_refuses_existing_output(tmp_path: Path) -> None:
 # --- tool_version is provenance, not configuration ------------------------
 
 
+@pytest.fixture
+def refusing_tool_version(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Put the process on the non-test branch with a stale override exported."""
+    monkeypatch.setattr(version_module, "_running_under_pytest", lambda: False)
+    monkeypatch.setattr(version_module, "_override_refusal_reported", False)
+    monkeypatch.setenv(TOOL_VERSION_ENV, "99.99.99-EVIL")
+
+
 def test_tool_version_refuses_an_environment_override_outside_the_test_suite(
-    monkeypatch: pytest.MonkeyPatch,
+    refusing_tool_version: None,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     """``BVLOS_SIM_TOOL_VERSION`` silently relabelled every artifact it touched.
 
@@ -243,14 +253,44 @@ def test_tool_version_refuses_an_environment_override_outside_the_test_suite(
     in a batch worker's shell profile mislabelled every artifact that worker
     wrote — which ``docs/tickets/103`` could only warn about in prose.
     """
-    monkeypatch.setattr(version_module, "_running_under_pytest", lambda: False)
-    monkeypatch.setenv(TOOL_VERSION_ENV, "99.99.99-EVIL")
-
-    with pytest.warns(RuntimeWarning, match=TOOL_VERSION_ENV):
-        reported = tool_version()
+    reported = tool_version()
 
     assert reported == resolved_package_version()
     assert reported != "99.99.99-EVIL"
+    stderr = capsys.readouterr().err
+    assert TOOL_VERSION_ENV in stderr
+    assert "99.99.99-EVIL" in stderr
+
+
+def test_refusing_the_override_cannot_itself_kill_the_cli(
+    refusing_tool_version: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The refusal was a ``RuntimeWarning``, so ``-W error`` turned it fatal.
+
+    ``PYTHONWARNINGS=error`` is standard CI hardening and the obvious way to
+    make a dependency's deprecations fatal. Under it the refusal raised, the
+    CLI died with exit ``1`` — a code outside the documented set — and an
+    operator lost every artifact of the run to a stale environment variable the
+    tool had already decided to ignore.
+    """
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        reported = tool_version()
+
+    assert reported == resolved_package_version()
+    assert TOOL_VERSION_ENV in capsys.readouterr().err
+
+
+def test_the_override_refusal_is_reported_once_per_process(
+    refusing_tool_version: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A batch builds one envelope per run; the notice must not scale with them."""
+    for _ in range(5):
+        tool_version()
+
+    assert capsys.readouterr().err.count(TOOL_VERSION_ENV) == 1
 
 
 def test_tool_version_override_still_pins_the_placeholder_under_pytest(
@@ -269,19 +309,16 @@ def test_tool_version_override_still_pins_the_placeholder_under_pytest(
 
 
 def test_estimate_envelope_records_the_real_version_despite_a_forged_override(
-    monkeypatch: pytest.MonkeyPatch,
+    refusing_tool_version: None,
 ) -> None:
     """The forged value must not reach the artifact an auditor reads."""
-    monkeypatch.setattr(version_module, "_running_under_pytest", lambda: False)
-    monkeypatch.setenv(TOOL_VERSION_ENV, "99.99.99-EVIL")
-
-    with pytest.warns(RuntimeWarning, match=TOOL_VERSION_ENV):
-        result = runner.invoke(
-            app, ["estimate", str(MISSION), str(VEHICLE), "--engineering-only"]
-        )
+    result = runner.invoke(
+        app, ["estimate", str(MISSION), str(VEHICLE), "--engineering-only"]
+    )
 
     assert result.exit_code == int(CliExitCode.SUCCESS)
-    assert json.loads(result.output)["tool_version"] == resolved_package_version()
+    assert json.loads(result.stdout)["tool_version"] == resolved_package_version()
+    assert TOOL_VERSION_ENV in result.stderr
 
 
 # --- calibration lineage in the artifact -----------------------------------

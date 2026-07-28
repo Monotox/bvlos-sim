@@ -429,7 +429,7 @@
   },
   "scenario_id": "pipeline-passed-v1",
   "scenario_schema_version": "scenario.v1",
-  "schema_version": "scenario-report.v3",
+  "schema_version": "scenario-report.v4",
   "status": "passed",
   "timeline": [
     {

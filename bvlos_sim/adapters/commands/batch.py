@@ -221,6 +221,7 @@ def _write_batch_file_outputs(
     output_dir: Path | None,
     output_format: BatchOutputFormat,
     results: list[BatchRunResult],
+    engineering_only: bool = False,
 ) -> None:
     if output_dir is None or output_format not in _BATCH_FILE_OUTPUT_FORMATS:
         return
@@ -228,6 +229,7 @@ def _write_batch_file_outputs(
         output_dir=output_dir,
         output_format=OutputFormat(output_format),
         results=results,
+        engineering_only=engineering_only,
     )
 
 
@@ -327,7 +329,9 @@ def batch(
         "--engineering-only",
         help=(
             "Treat computationally feasible runs as successful even when "
-            "operational evidence is missing. Default batch status is fail-closed."
+            "operational evidence is missing. A check that ran and failed, and "
+            "any non-waivable warning code, still count as INFEASIBLE. Default "
+            "batch status is fail-closed."
         ),
     ),
     validate_only: bool = typer.Option(
@@ -414,6 +418,7 @@ def batch(
             output_dir=output_dir,
             output_format=format,
             results=results,
+            engineering_only=engineering_only,
         )
         _write_output(_render_batch_stdout(format, results), None)
         raise typer.Exit(code=_batch_exit_code(results))
