@@ -106,6 +106,7 @@ Deterministic mission estimation and static feasibility checks.
 | `--wind-layer` | — | `ALT:EAST:NORTH` altitude-banded wind; repeatable |
 | `--max-segment-length-m` | — | Sample straight legs at bounded intervals (works in v1 and v2) |
 | `--calibration` | — | Apply a `calibration-profile.v2` artifact |
+| `--calibration-traces` | — | Source `flight-trace.v1` document; repeat for every trace used by `--calibration`. Without them the profile still applies, but earns no `log_calibrated` credit |
 
 ```bash
 uv run bvlos-sim estimate \
@@ -152,8 +153,8 @@ unavailable) and machine-readable assertions over the resulting estimate.
 **Usage:** `bvlos-sim scenario SCENARIO [--format FMT] [--output PATH]`
 
 Formats: `json` (`scenario-report.v3`), `markdown`, `summary`, `checklist`,
-`profile`, `geojson`, `kml`. Also accepts `--engineering-only` and
-`--calibration`.
+`profile`, `geojson`, `kml`. Also accepts `--engineering-only`, and takes
+`--calibration` with one `--calibration-traces` flag per source trace.
 
 ```bash
 uv run bvlos-sim scenario examples/scenarios/pipeline_demo_001_scenario.yaml \
@@ -293,6 +294,19 @@ command exits `10` so the no-credit result stays auditable. It never assesses
 Annex E containment or OSO compliance and is a planning aid, not an
 authorization.
 
+The maximum-AGL/1:1-buffer gate takes the conservative minimum terrain over
+the full declared operational/contingency-volume plus Ground Risk Buffer
+corridor; centreline-only terrain providers and grids that do not cover the
+width are refused. If `assets.geofences_file` supplies ICAO
+`properties.airspace_class` labels, a label with explicit altitude/time scope
+can refute the declared worst case only when it overlaps the modeled corridor
+and implies a higher initial ARC. A different letter that maps to an equal or
+lower ARC is not a contradiction. Unbounded/timeless labels stay advisory, and
+neither a match nor an absence verifies the declaration: the fetch workflow
+retains keep-out airspace only, SORA 2.5 permits multiple classifications across
+one operational volume, and no NOTAM/TFR/UAS geo-zone currency source is
+consulted. The SORA envelope records the geofence input digest.
+
 ## validate
 
 Compare a predicted mission estimate against an observed flight trace
@@ -326,16 +340,38 @@ fabricated.
 
 **Usage:** `bvlos-sim calibrate VEHICLE TRACE... [--format markdown|json]`
 
-Apply the resulting `calibration-profile.v2` artifact anywhere with
-`--calibration PATH` (`estimate`, `scenario`, `validate`). It overrides only
-the fitted fields, and its `base_vehicle_id` must match the vehicle.
+Apply the resulting `calibration-profile.v2` artifact to `estimate` or
+`scenario` with `--calibration PATH` plus one repeatable
+`--calibration-traces TRACE` per source trace. The command parses and segments
+those traces again, reproduces the dataset id and source ids, reruns the
+deterministic fitter, and compares a canonical digest of every parameter record.
+Only then is a runtime-only proof allowed to clear `ENERGY_MODEL_UNCALIBRATED`.
 
-Only the **energy** coefficients answer `ENERGY_MODEL_UNCALIBRATED`. A trace
-without battery telemetry yields none of them, and the resulting profile leaves
-the energy model uncalibrated rather than appearing to answer it — so a profile
-that fits kinematics alone will not clear that warning or unblock a `GO`.
-`calibration-profile.v1` artifacts still load; they carry no energy coefficients
-and are treated accordingly.
+Supplying `--calibration` without the traces is not an error: the fitted
+coefficients are applied and `provenance.calibration_lineage.state` reports
+`unverified`, so the artifact states that nothing reproduced the profile. The
+vehicle never reaches `log_calibrated` that way, so `ENERGY_MODEL_UNCALIBRATED`
+keeps blocking the operational verdict until the traces arrive or the code is
+acknowledged. Traces that do not reproduce the profile are a different matter
+and remain invalid input. The proof is deliberately absent from serialized
+vehicle files, so copying `calibration_status: log_calibrated` and an
+`energy_calibration` block does not copy trust.
+
+`validate --calibration` is intentionally different: it applies an untrusted
+candidate so an independent held-out trace can assess it, and grants no
+operational calibration credit.
+
+Only the **energy** coefficients answer `ENERGY_MODEL_UNCALIBRATED`, and the
+profile must at least fit `cruise_power_w`, the coefficient every moving mission
+uses or falls back to. A trace without battery telemetry yields no energy fit,
+and a kinematics-only profile cannot clear that warning or unblock a `GO`.
+Legacy `calibration-profile.v1` artifacts still parse for inspection and
+candidate validation. They cannot earn operational credit without source traces
+that reproduce the current deterministic artifact.
+
+This proves reproducibility and content integrity, not flight authenticity. A
+normalized trace can itself be fabricated, and its `raw_log_sha256` remains an
+assertion until the raw log bytes are independently supplied and checked.
 
 ## ingest-log
 
@@ -512,14 +548,21 @@ Most can be accepted per mission via `constraints.accepted_warning_codes` (see
 [Missions and vehicles](missions.md#constraints)): acknowledged codes stay in
 every artifact but stop blocking `GO`; any unlisted warning still blocks.
 
-Four cannot. `MAX_WIND_EXCEEDED` and `RESERVE_BELOW_FAILSAFE_ABORT_THRESHOLD`
+Eight cannot. `MAX_WIND_EXCEEDED` and `RESERVE_BELOW_FAILSAFE_ABORT_THRESHOLD`
 report that a limit the vehicle profile itself declares was exceeded, and
 `VEHICLE_WIND_ENVELOPE_UNDECLARED` reports that the wind limit is absent, so
 the same envelope cannot be checked at all;
 `GROUND_RISK_FOOTPRINT_INVALID` reports that evidence the mission itself
-declares fails its own invariants. Listing any of them is a schema error
-rather than a waiver, `--engineering-only` does not forgive them either, and
-they are marked **non-waivable** below.
+declares fails its own invariants. `GEOFENCE_ZERO_ZONES`,
+`GEOFENCE_COVERAGE_MISSING`, `OBSTACLE_ZERO_FEATURES` and
+`OBSTACLE_COVERAGE_MISSING` report that a gated evidence category was
+configured but consulted nothing — an empty collection, or one whose features
+all sit outside the [route relevance envelope](#evidence-relevance), leaves the
+clearance check indistinguishable from one that was never supplied an asset.
+Accepting any of the eight would let the file that supplies the evidence waive
+the check on it. Listing any of them is a schema error rather than a waiver,
+`--engineering-only` does not forgive them either, and they are marked
+**non-waivable** below.
 
 | Code | Meaning |
 |------|---------|
@@ -529,16 +572,18 @@ they are marked **non-waivable** below.
 | `GROUND_RISK_FOOTPRINT_INVALID` | **Non-waivable.** The mission's declared `sora.ground_risk_footprint` is not usable as ground-risk evidence. |
 | `RESERVE_BELOW_FAILSAFE_WARN_THRESHOLD` | Predicted landing reserve is below the low-battery warning threshold. |
 | `GEOFENCE_EVALUATED_2D_ONLY` | At least one zone declares neither `floor_m` nor `ceiling_m`, so it is evaluated as an unbounded 2D column. Zones declaring either bound are altitude-constrained and do not raise this. |
-| `GEOFENCE_ZERO_ZONES` | A geofence file is configured but contains zero zones — the clearance check evaluated no airspace. |
-| `GEOFENCE_COVERAGE_MISSING` | Zones were loaded, but none lies inside the [route relevance envelope](#evidence-relevance) — the clearance check evaluated no airspace the mission can reach. |
-| `OBSTACLE_ZERO_FEATURES` | No obstacle was consulted: either the configured file contains zero obstacles, or `min_obstacle_clearance_m` is set with no `assets.obstacles_file` at all. |
-| `OBSTACLE_COVERAGE_MISSING` | Obstacles were loaded, but none lies inside the [route relevance envelope](#evidence-relevance) — the clearance check evaluated no vertical structure the mission can reach. |
+| `GEOFENCE_ZERO_ZONES` | **Non-waivable.** A geofence file is configured but contains zero zones — the clearance check evaluated no airspace. |
+| `GEOFENCE_COVERAGE_MISSING` | **Non-waivable.** Zones were loaded, but none lies inside the [route relevance envelope](#evidence-relevance) — the clearance check evaluated no airspace the mission can reach. |
+| `OBSTACLE_ZERO_FEATURES` | **Non-waivable.** No obstacle was consulted: either the configured file contains zero obstacles, or `min_obstacle_clearance_m` is set with no `assets.obstacles_file` at all. |
+| `OBSTACLE_COVERAGE_MISSING` | **Non-waivable.** Obstacles were loaded, but none lies inside the [route relevance envelope](#evidence-relevance) — the clearance check evaluated no vertical structure the mission can reach. |
 | `OBSTACLE_KEEP_OUT_NOT_CONFIGURED` | Every obstacle has zero radius and uncertainty and `min_obstacle_clearance_m` is unset, so the keep-out volume has no width. |
 | `DEPARTURE_TIME_MISSING` | A geofence has a time window but the mission has no `departure_time`; the zone is treated as always active. |
 | `DIVERT_ENERGY_TAS_ONLY` | A scenario divert estimate used TAS without wind correction. |
 | `POPULATION_DENSITY_DIMENSION_MISSING` | Population grid present but the vehicle omits `characteristic_dimension_m`; iGRC cannot be computed. |
 | `GUST_DATA_UNAVAILABLE` | `max_gust_mps` is set but no provider supplies gust data. |
-| `ENERGY_MODEL_UNCALIBRATED` | `vehicle.calibration_status` is absent or `placeholder_values`, so every energy figure rests on unvalidated coefficients. Supply a fitted profile with `--calibration`, or declare `manufacturer_derived`. |
+| `ENERGY_MODEL_UNCALIBRATED` | Energy coefficients have no matching runtime refit proof. This includes an absent/`placeholder_values` status and a serialized `log_calibrated` + `energy_calibration` claim loaded without the source traces. Supply a fitted profile with `--calibration` and every source trace with repeatable `--calibration-traces`. Declaring `manufacturer_derived` instead raises the separate waivable `ENERGY_MODEL_CALIBRATION_SELF_DECLARED`. |
+| `HOVER_POWER_USED_AS_DESCENT_POWER` | A hover-capable vehicle omits `vehicle.energy.descent_power_w`, so powered descent is billed at `hover_power_w`. The substitution is conservative — a VTOL descends on its lift rotors, not on a wing — but the figure is unmeasured. Declare `descent_power_w`. |
+| `ENERGY_MODEL_CALIBRATION_SELF_DECLARED` | `vehicle.calibration_status` is `manufacturer_derived`: an operator attestation that the power coefficients come from published data, which nothing in the run checks against observed flight. Accept the code to put the attestation on record, or fit a profile with [`calibrate`](#calibrate), pass it with `--calibration`, and supply every source trace with `--calibration-traces`. |
 | `ENERGY_REFERENCE_CONDITIONS_MISSING` | The vehicle declares `operating_mass_kg` without `reference_mass_kg` (or a reference density), so mass/density scaling is inert. |
 | `ROUTE_ACTIONS_AFTER_RTL` | Route items after an RTL are estimated but unreachable. |
 | `LOITER_RADIUS_IGNORED` | `loiter_radius_m` is ignored; loiter is modeled as station-keep. |
@@ -551,22 +596,27 @@ they are marked **non-waivable** below.
 
 Geofence and obstacle evidence is tested for *relevance*, not only for
 presence. The estimator builds a **route relevance envelope**: a circle centred
-on the route, with a radius covering the route itself plus the furthest the
-aircraft could ever get from it — `battery_capacity_wh / cruise_power_w` hours
-at `cruise_speed_mps`, the longest divert or return-to-home the vehicle is
-capable of. For obstacles the envelope is widened to at least the declared
+on the route, with a radius covering the route itself plus a fixed 100 km
+locality buffer. For obstacles the envelope is widened to at least the declared
 keep-out width (`min_obstacle_clearance_m` plus the obstacle's own `radius_m`
-and `uncertainty_m`) so a short-range aircraft still checks everything that can
-conflict with it.
+and `uncertainty_m`) so nothing that can conflict is ever outside it.
 
-If no loaded zone or obstacle falls inside that envelope, the file is describing
+The buffer is deliberately a constant rather than anything derived from the
+vehicle. It used to be `battery_capacity_wh / cruise_power_w` hours at
+`cruise_speed_mps` — the aircraft's outer reach — which meant the operator
+whose evidence was being audited also chose the threshold it was judged by, and
+it failed both ways: declaring a 3 W cruise power stretched the envelope to
+19 440 km and let assets on another continent certify the route, while a small
+pack shrank it to 5.76 km and rejected a real mast 6.45 km away.
+
+If no loaded zone or obstacle falls inside the envelope, the file is describing
 somewhere else, and `GEOFENCE_COVERAGE_MISSING` / `OBSTACLE_COVERAGE_MISSING`
-fire. One relevant feature is enough — a national fetch that happens to include
-the route is real evidence. The envelope is an outer bound on where the aircraft
-can be, not a proof that the file covers the whole route; it answers "is this
-evidence about this mission at all". This mirrors `TERRAIN_COVERAGE_MISSING` and
-`POPULATION_COVERAGE_MISSING`, which fail closed when their grids do not cover
-the route.
+fire. Both are non-waivable, so the repair is to re-fetch for the area actually
+being flown. One relevant feature is enough — a national fetch that happens to
+include the route is real evidence. The envelope answers "is this evidence
+about this mission at all", not "does this file cover the whole route". This
+mirrors `TERRAIN_COVERAGE_MISSING` and `POPULATION_COVERAGE_MISSING`, which
+likewise compare route geometry against the data's own extent.
 
 ## Failure codes
 
@@ -582,6 +632,7 @@ accept a failure.
 | `UNSUPPORTED_ALTITUDE_REFERENCE_TERRAIN` | `altitude_reference: terrain` was used with no terrain provider configured. |
 | `TERRAIN_COVERAGE_MISSING` | The terrain grid has no coverage at a sampled route position, a landing-zone surface, or is absent while `min_terrain_clearance_m` is set. |
 | `POPULATION_COVERAGE_MISSING` | The population grid does not cover the assessed route footprint. |
+| `WIND_COVERAGE_MISSING` | A wind query fell outside the grid's own `time_s`, `lat` or `lon` extent, or above the top of its `altitude_m` axis. Queries below the lowest altitude band still clamp, because a forecast's lowest band sits above ground level. The `context` names the axis, the queried value, and the grid's bounds. |
 | `SORA_INPUT_UNSUPPORTED` | The SORA assessment needs an input the mission or vehicle does not supply in a supported form (unsupported version, missing `max_speed_mps`, invalid assessment buffer). |
 | `UNSUPPORTED_LOITER_FOR_VEHICLE_CLASS` | Station-keep loiter was requested for a vehicle without hover capability. |
 | `MISSING_REQUIRED_SPEED_PROFILE` | No speed source resolves for a leg: no TAS for transit, RTH or divert, no station-keep authority, or no `turn_radius_m` for fixed-wing loiter. |

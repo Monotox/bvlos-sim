@@ -2,10 +2,55 @@
 
 ## Status
 
-Planned (deferred). Adding a coverage failure would turn some currently-passing
-missions into `NO-GO`, and the documented `fetch_wind.py` workflow produces
-grids that every such check would reject — so the fetch fix and the estimator
-fix have to land together, with a migration note.
+Implemented end to end.
+
+The deferral rested on a claim that turned out to be false. The shipped grids
+are spatially uniform within each (time, altitude) slice, so widening the
+alpine asset's degenerate 0.22 m-wide lat/lon axes to the box that sample is
+actually applied over changes no interpolated value — measured, max difference
+exactly 0.0 across the route's query envelope, with the mission energy figure
+unmoved at 83.94086469 Wh. The estimator-side check therefore landed without
+waiting for the fetcher.
+
+`FailureCode.WIND_COVERAGE_MISSING` is raised when a query falls outside
+`time_s`, `lat` or `lon`, or above the top of `altitude_m`. Queries *below* the
+lowest altitude band still clamp, deliberately: a forecast's lowest band is a
+height above ground, so takeoff, landing and every ground state sit under it by
+construction and failing closed there would reject every mission that leaves
+the ground.
+
+`metadata.spatial_model` is no longer inert — a single-point fetch reports
+`wind_provider_id: constant_field_grid` rather than `spatiotemporal_grid`, so a
+widened point sample cannot be mistaken for resolved data.
+
+The fetch-side follow-up is complete too. `fetch_wind.py` now takes
+`lat_min lat_max lon_min lon_max [step_deg]`, requests every point on that
+lattice through Open-Meteo's multi-location JSON API, and writes those bounds
+as the asset's interpolation/coverage extent. `fetch_all.py` uses the same box
+it uses for terrain, grown outward to a whole wind step, so strict coverage does
+not lose the far edge.
+
+The requested lattice is deliberately not presented as native weather-model
+resolution. Open-Meteo `best_match` varies by model and region (roughly
+1--25 km) and its JSON response does not name one native resolution. The asset
+therefore records `step_deg` as a requested application lattice, stores every
+returned source-grid-cell centre in row-major request order, and records the
+automatic model selection. Repeated source centres are disclosed. If one
+source cell also returns identical vectors everywhere, the provider is honestly
+downgraded to `constant_field_grid`; if Open-Meteo downscaling makes those
+vectors vary, it remains a spatiotemporal sampled field but still says the
+lattice is not native resolution.
+
+Open-Meteo's 10/80/120/180 m wind levels are AGL at each returned location;
+they are not four common AMSL planes over terrain. `wind-grid.v1` has one
+shared AMSL altitude axis, so the fetcher linearly interpolates each location's
+profile onto the intersection of the AMSL ranges all locations actually cover.
+It never vertically extrapolates. If the box has 170 m or more of relief there
+is no common interval and the fetch fails. The operator must reduce the
+operating area, assess distinct terrain bands as separate missions, supply a
+wind product already expressed on common AMSL levels, or explicitly accept the
+single-point constant-field approximation. The generated metadata records the
+source AGL levels, elevation range, common AMSL interval, and vertical model.
 
 ## Goal
 
@@ -22,9 +67,9 @@ flight is cancelled, and the `weather` evidence category is one of the gated
 checks a `GO` depends on — so a wind grid that silently answers for the wrong
 continent is a fail-open hole in the middle of the fail-closed gate.
 
-## Current gap
+## Former gaps (before implementation)
 
-### 1. Out-of-coverage queries clamp to the nearest edge, silently
+### 1. Out-of-coverage queries clamped to the nearest edge, silently
 
 `_interp_index` (`bvlos_sim/estimator/environment/wind.py:104-113`) is explicit
 about it:
@@ -53,7 +98,7 @@ Same mission, same distance out of coverage, opposite verdicts. The wind case
 also passes `constraints.max_wind_mps: 10.0` on the strength of a number
 measured over Kansas.
 
-### 2. The documented fetch workflow produces single-point grids
+### 2. The documented fetch workflow produced single-point grids
 
 `bvlos_sim/scripts/fetch_wind.py:27` sets:
 
@@ -73,13 +118,13 @@ $ grep -rn "spatial_model" bvlos_sim/ | grep -v scripts
 $
 ```
 
-So every grid produced by the documented workflow (`fetch_all.py`,
-`fetch_wind.py`, and the `examples/real_world/` recipe) is a point sample that
-the estimator clamps across the entire mission area and reports as
-`wind_provider_id: spatiotemporal_grid`. The provider id claims a spatial model
-the data does not have.
+Before the repair, every grid produced by the documented workflow
+(`fetch_all.py`, `fetch_wind.py`, and the `examples/real_world/` recipe) was a
+point sample that the estimator clamped across the entire mission area and
+reported as `wind_provider_id: spatiotemporal_grid`. The provider id claimed a
+spatial model the data did not have.
 
-The demo asset shipped in the repository is one of these:
+The original demo asset was one of these:
 
 ```yaml
 # examples/real_world/assets/wind_grid.yaml
@@ -90,14 +135,14 @@ metadata:
   spatial_model: single-point constant field
 ```
 
-The alpine route spans several kilometres. Every wind value in the flagship
-real-data demo is the clamped edge of a 0.22 m box.
+The alpine route spanned several kilometres. Every wind value in the original
+real-data demo was the clamped edge of a 0.22 m box.
 
-These two compound: without a coverage check, a single-point grid is
+These two compounded: without a coverage check, a single-point grid was
 indistinguishable from real spatial coverage; with a coverage check, every grid
-the tooling currently produces would fail. Neither half is shippable alone.
+the tooling produced would fail. Neither half was shippable alone.
 
-## Scope
+## Implemented scope
 
 - Add `WIND_COVERAGE_MISSING` to `FailureCode`, matching the terrain and
   population codes in kind and in fail-closed behaviour.
@@ -139,10 +184,12 @@ the tooling currently produces would fail. Neither half is shippable alone.
 2. The Kansas-grid reproduction returns a non-`GO` verdict with a named
    coverage code instead of `Weather limits PASS`.
 3. `fetch_wind.py` and `fetch_all.py` produce a grid whose lat/lon axes span the
-   requested area, and a mission using a freshly fetched grid still passes.
-4. `wind_provider_id` distinguishes a genuine spatiotemporal grid from a
-   constant field, so the metadata cannot claim spatial fidelity the asset does
-   not carry.
+   requested area. Where all requested locations share a covered AMSL interval,
+   their AGL profiles are regridded to it without extrapolation; otherwise the
+   fetch fails instead of writing height-misaligned values.
+4. `wind_provider_id` distinguishes a spatially sampled field from a constant
+   field, while metadata keeps the requested lattice separate from returned
+   source-cell centres so neither provider id claims native model resolution.
 5. `docs/missions.md` documents the wind coverage contract next to the terrain
    one, and `examples/real_world/README.md` documents the new fetch extent
    arguments.

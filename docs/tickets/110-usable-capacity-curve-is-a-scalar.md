@@ -2,9 +2,31 @@
 
 ## Status
 
-Planned (deferred). The fix is a fork in the road — integrate the curve, or
-delete it — and either branch changes energy numbers, so it needs a decision
-before it needs code.
+Implemented as **Option B**.
+
+`energy.usable_capacity_curve` is gone. `energy.usable_capacity_fraction` — a
+single float in `(0, 1]`, default `1.0` — replaces it, and it is applied to the
+mission budget, the reserve threshold, `_deliverable_capacity_wh`, and the RTH
+and divert budgets alike, which is what the curve never was. Declaring `0.7`
+now moves `usable_energy_wh` from 675.0 to 405.0 on the reference pack; the
+curve left it at 675.0 for every shape the schema accepted.
+
+Option B over Option A because the ticket's own reasoning holds: A makes energy
+path-dependent and requires reversing the ordering validator, and neither buys
+anything until the model can fit a discharge curve from a log — which
+`calibrate` does not do and which this ticket puts out of scope. A constant
+derating that is honestly described beats a curve that is silently ignored.
+
+A vehicle file still carrying `usable_capacity_curve` is rejected at load with
+a message naming the replacement field, rather than the generic "extra inputs
+are not permitted" that `extra="forbid"` would emit. Vehicle files carry no
+`schema_version` key, so the `vehicle.v5` → `vehicle.v6` bump is a label in the
+output envelopes and `schema-versions`; there is no migration function to write
+and none is registered (`migration/registry.py` is mission-only).
+
+Still true, and now the only remaining gap here: the field is operator-declared.
+`calibrate` does not fit it, so its provenance story stays "declared", exactly
+as the Integration Requirements below anticipated.
 
 ## Goal
 

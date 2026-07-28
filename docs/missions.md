@@ -92,14 +92,18 @@ no longer force `NO-GO`. Unlisted warnings keep blocking. Because the
 acceptance lives in the mission file, it is versioned and reviewed with the
 mission, not slipped in on a command line.
 
-!!! warning "Four codes cannot be accepted"
+!!! warning "Eight codes cannot be accepted"
 
     `MAX_WIND_EXCEEDED` and `RESERVE_BELOW_FAILSAFE_ABORT_THRESHOLD` report that
     a limit the **vehicle profile itself declares** was exceeded, and
     `VEHICLE_WIND_ENVELOPE_UNDECLARED` reports that the wind limit is missing
     entirely, so the same envelope cannot be checked at all.
     `GROUND_RISK_FOOTPRINT_INVALID` reports that the mission's own
-    `sora.ground_risk_footprint` fails its invariants. Listing any of the four
+    `sora.ground_risk_footprint` fails its invariants. `GEOFENCE_ZERO_ZONES`,
+    `GEOFENCE_COVERAGE_MISSING`, `OBSTACLE_ZERO_FEATURES` and
+    `OBSTACLE_COVERAGE_MISSING` report that a gated evidence category was
+    configured but consulted nothing, which is missing evidence rather than a
+    modeling caveat. Listing any of the eight
     is a schema error, because a mission file must not be able to sign off the
     aircraft's own envelope or waive the check on evidence it declares itself.
     Fix the mission or correct the vehicle profile instead.
@@ -124,7 +128,17 @@ estimation:
     - {altitude_m: 500.0, wind_east_mps: 6.0, wind_north_mps: -1.0}
   max_segment_length_m: 500.0  # sample straight legs at bounded intervals
   min_groundspeed_mps: 3.0
+  isa_temperature_offset_c: 0.0  # forecast deviation from the ISA standard day
 ```
+
+`isa_temperature_offset_c` is the forecast air temperature minus the ISA
+standard value, in kelvin, and it feeds the air-density scaling of phase power.
+It only bites when the vehicle declares `energy.reference_density_kgm3` — that
+is the density the coefficients were measured at, and without it there is no
+ratio to form. Warm air is thinner and costs more power: on the reference
+mission, ISA+25 raises the energy budget about 4 % and ISA−25 lowers it about
+the same. The default of `0.0` is a standard day, so omitting it changes
+nothing.
 
 Wind precedence, strongest first: CLI `--wind-layer` flags → mission
 `assets.wind_grid_file` → `estimation.wind_layers` → scalar
@@ -159,9 +173,9 @@ scripts (`uv sync --extra scripts` first):
 
 | Script | Produces | Notes |
 |---|---|---|
-| `fetch_all.py <lat> <lon>` | terrain + wind + landing zones | Convenience wrapper over the three below; prints the `assets:` block |
+| `fetch_all.py <lat> <lon>` | terrain + wind + landing zones | Convenience wrapper over the three below; prints the `assets:` block; `--wind-single-point` explicitly selects a constant-field approximation |
 | `fetch_terrain.py` | `terrain_file` | SRTM; use `--void-policy interpolate` over water |
-| `fetch_wind.py` | `wind_grid_file` | Open-Meteo forecast bands, metres AMSL |
+| `fetch_wind.py <lat_min> <lat_max> <lon_min> <lon_max> [step_deg]` | `wind_grid_file` | Open-Meteo forecast bands, metres AMSL; bbox sampling by default, with the requested lattice and returned source-grid-cell centres recorded separately |
 | `fetch_landing_zones.py` | `landing_zones_file` | OSM aeroway features via Overpass |
 | `fetch_geofences.py` | `geofences_file` | OpenAIP (complete) or Overpass (way-based only) |
 | `fetch_obstacles.py` | `obstacles_file` | OSM towers, masts, cranes, and power lines via Overpass; requires `--base-altitude-amsl-m` because OSM height tags are AGL and `properties.height_m` must be AMSL |
@@ -186,8 +200,25 @@ elevations_m:
 ```
 
 **Wind grid** (`wind-grid.v1`) — wind as a function of time, altitude, lat,
-lon; quadrilinear interpolation, clamped at domain edges. Each axis must be
-strictly increasing with at least 2 entries:
+lon; quadrilinear interpolation. Each axis must be strictly increasing with at
+least 2 entries. The grid must **cover the mission**: a query outside `time_s`,
+`lat` or `lon`, or above the top of `altitude_m`, fails the estimate with
+`WIND_COVERAGE_MISSING` rather than extrapolating from the nearest edge, the
+same way terrain and population grids fail closed. Queries *below* the lowest
+altitude band still clamp, because a forecast's lowest band is a height above
+ground and every mission starts underneath it:
+
+`fetch_wind.py` treats Open-Meteo's 10/80/120/180 m levels as AGL at each
+sample location. Since the asset has one shared AMSL axis, it interpolates each
+profile onto the intersection of the AMSL ranges covered everywhere in the
+box, without vertical extrapolation. If terrain relief leaves no common range
+(170 m or more for these source levels), the fetch is rejected. Reduce the
+operating area, assess distinct terrain bands as separate missions, supply a
+wind product already defined on common AMSL levels, or use `--single-point`
+only when a clearly labelled constant-field approximation is appropriate. A
+mission accepts one wind-grid file, so separately fetched tiles are not
+silently mosaicked. Metadata records both the source AGL levels and the common
+AMSL range.
 
 ```yaml
 axes:
@@ -207,7 +238,17 @@ altitude band; a zone only conflicts when horizontal geometry intersects *and*
 altitude bands overlap) and `active_from`/`active_until`/`recurrence`
 (`daily`/`weekdays`) for time-windowed zones — evaluated against
 `departure_time`, and treated as always active (with a warning) when it is
-missing.
+missing. Fetched assets may also carry `properties.airspace_class`, a decoded
+ICAO class letter or special-use area label preserved alongside `kind`. The
+operational `sora` command treats those labels as incomplete, refutation-only
+evidence. A label rejects the declared worst case only when explicit
+altitude/time bounds overlap the operational/contingency corridor and the
+observed class implies a higher initial ARC. Equal/lower-risk, unbounded or
+timeless labels remain advisory; no label proves completeness, exclusivity, or
+day-of-flight currency. The openAIP fetcher preserves its raw `lowerLimit` and
+`upperLimit` objects under `properties.airspace_class_source_scope` but does not
+guess at AGL, MSL or flight-level conversion without terrain/pressure context;
+those records therefore remain altitude-scope-unknown for this check.
 
 **Landing zones** (`landing-zone-geojson.v1`) — `Point`/`Polygon`/
 `MultiPolygon` features. `properties.altitude_amsl_m` gives the surface
@@ -247,7 +288,7 @@ infeasible; `max_range_m` is checked against the maximum distance from home at
 leg endpoints. When any link is `required`, at least one required link must be
 feasible; the selected link is the feasible one with the lowest priority.
 
-## Vehicle (`vehicle.v5`)
+## Vehicle (`vehicle.v6`)
 
 ```yaml
 vehicle_id: quadplane_v1          # matched against mission.vehicle_profile
@@ -278,7 +319,9 @@ energy:
   cruise_power_w: 450.0
   hover_power_w: 1200.0           # required for hover-capable loiter
   climb_power_w: 1500.0           # falls back to cruise_power_w when omitted
-  # descent_power_w: 400.0        # same fallback
+  descent_power_w: 900.0          # omitting it bills descent at hover_power_w
+                                  # on a hover-capable vehicle, and raises
+                                  # HOVER_POWER_USED_AS_DESCENT_POWER
   reference_mass_kg: 11.0         # all-up mass the power values were measured at
   reference_density_kgm3: 1.225   # air density they were measured at
   battery_specific_energy_wh_per_kg: 225.0    # size-battery only; see below
@@ -294,10 +337,11 @@ capabilities:
   forward_flight: true
 
 # manufacturer_derived | placeholder_values | log_calibrated.
-# Anything but the first or last — including omitting the field — raises
-# ENERGY_MODEL_UNCALIBRATED, which blocks GO. `--calibration` stamps
-# log_calibrated for you, but only when the profile carries fitted *energy*
-# coefficients; a profile that fits kinematics alone leaves the status as-is.
+# placeholder_values, or omitting the field, raises ENERGY_MODEL_UNCALIBRATED;
+# manufacturer_derived raises the waivable ENERGY_MODEL_CALIBRATION_SELF_DECLARED.
+# Both block GO until acknowledged. A serialized log_calibrated claim is not
+# trusted on its own: --calibration plus every --calibration-traces input must
+# reproduce the dataset and deterministic fitter output at runtime.
 calibration_status: placeholder_values
 
 metadata:
@@ -316,10 +360,20 @@ cruise power — and reports the resulting time-weighted power. Hover loiter use
 hover power. Optional fidelity fields — `energy.reference_mass_kg`,
 `energy.reference_density_kgm3`, `energy.induced_power_mass_exponent` (hover and
 climb), `energy.cruise_power_mass_exponent` (forward flight, default `0.5`), and
-`energy.usable_capacity_curve` — add deterministic mass, ISA-density, and
-usable-state-of-charge scaling; they are closed-form pre-calibration aids, not
+`energy.usable_capacity_fraction` — add deterministic mass, ISA-density, and
+pack-derating scaling; they are closed-form pre-calibration aids, not
 a substitute for fitting against your own flight logs with
 [`calibrate`](cli.md#calibrate).
+
+`energy.usable_capacity_fraction` is the share of nameplate capacity the pack
+is trusted to actually deliver, covering voltage sag and Peukert-style losses.
+It is a single float in `(0, 1]` and defaults to `1.0`. It replaced
+`usable_capacity_curve` in `vehicle.v6`: that field looked like a
+state-of-charge curve but the estimator only ever read it at `soc = 1.0`, which
+the ordering validator made its maximum, so every physically natural sag curve
+was an exact no-op. A file still carrying the old key is rejected with a
+message naming this one. The derating applies to the mission budget, the
+reserve threshold, and the RTH and divert budgets alike.
 
 !!! warning "`mass.operating_mass_kg` needs both reference conditions"
 
@@ -405,11 +459,11 @@ envelope.
 | Category | What fills it | Also needed to actually pass |
 |---|---|---|
 | `energy` | always evaluated — `vehicle.energy` is mandatory | — |
-| `geofence` | `assets.geofences_file` | ≥ 1 zone; an empty collection raises `GEOFENCE_ZERO_ZONES`, and zones that all sit beyond the aircraft's reach raise `GEOFENCE_COVERAGE_MISSING`. Both block `GO` |
+| `geofence` | `assets.geofences_file` | ≥ 1 zone; an empty collection raises `GEOFENCE_ZERO_ZONES`, and zones that all sit outside the [route relevance envelope](cli.md#evidence-relevance) raise `GEOFENCE_COVERAGE_MISSING`. Both block `GO` and neither can be accepted |
 | `landing_zone` | `assets.landing_zones_file` | zone surface altitude, from `properties.altitude_amsl_m` or terrain coverage |
 | `resource` | vehicle `resource_systems` (≥ 1 entry) | at least one system feasible, RTH demand included |
 | `link` | mission `link_systems` (≥ 1 entry) | `required: false` on every link still satisfies the category |
-| `obstacle` | `assets.obstacles_file`, **or** `constraints.min_terrain_clearance_m` with `assets.terrain_file` | an empty obstacle file, or `min_obstacle_clearance_m` set with no obstacle file, raises `OBSTACLE_ZERO_FEATURES`; obstacles that all sit beyond the aircraft's reach raise `OBSTACLE_COVERAGE_MISSING`. Both block `GO`. Terrain clearance alone satisfies the category silently — it proves nothing about masts or towers, so fetch obstacles with `fetch_obstacles.py` |
+| `obstacle` | `assets.obstacles_file`, **or** `constraints.min_terrain_clearance_m` with `assets.terrain_file` | an empty obstacle file, or `min_obstacle_clearance_m` set with no obstacle file, raises `OBSTACLE_ZERO_FEATURES`; obstacles that all sit outside the [route relevance envelope](cli.md#evidence-relevance) raise `OBSTACLE_COVERAGE_MISSING`. Both block `GO` and neither can be accepted. Terrain clearance alone satisfies the category silently — it proves nothing about masts or towers, so fetch obstacles with `fetch_obstacles.py` |
 | `weather` | `constraints.max_wind_mps` **or** `constraints.max_crosswind_mps`, **and** a configured wind source | the wind source must be non-zero: `assets.wind_grid_file`, `estimation.wind_layers`, or non-zero `estimation.wind_east_mps`/`wind_north_mps`. A zero constant wind counts as *no* source |
 | `rth` | `planned_home` — mandatory, so this is never missing | every timeline point feasible |
 | `ground_risk` | `assets.population_grid_file` **and** `vehicle.characteristic_dimension_m` | `estimate` accepts any loadable grid, including an unversioned diagnostic one; only the `sora` command demands `population-grid.v2` with provenance |
@@ -569,7 +623,7 @@ GRB was fed back through Step 2; Annex E compliance is always
 
 ## Contracts and versioning
 
-Input schemas (`mission.v7`, `vehicle.v5`, `scenario.v1`, `uncertainty.v2`,
+Input schemas (`mission.v7`, `vehicle.v6`, `scenario.v1`, `uncertainty.v2`,
 `stochastic.v2`, `batch.v1`, the GeoJSON asset schemas, `population-grid.v2`)
 and output envelopes (`estimator-envelope.v10`, `scenario-report.v3`, and the
 rest printed by [`schema-versions`](cli.md#schema-versions)) are stable public

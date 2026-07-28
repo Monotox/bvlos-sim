@@ -17,7 +17,7 @@ $ bvlos-sim estimate alpine_mission.yaml quadplane_v1.yaml --format checklist
 
 ## Pre-Flight Checklist: alpine_demo_001
 
-✓ Energy feasibility        PASS   reserve 603.56 Wh above threshold (828.56 Wh at landing, 225.00 Wh threshold)
+✓ Energy feasibility        PASS   reserve 591.06 Wh above threshold (816.06 Wh at landing, 225.00 Wh threshold)
 ◌ Geofence clearance        N/A    not evaluated
 ✓ Landing-zone coverage     PASS   reachable zone found at all 166 checked state(s)
 ◌ Resource availability     N/A    not evaluated
@@ -26,13 +26,13 @@ $ bvlos-sim estimate alpine_mission.yaml quadplane_v1.yaml --format checklist
 ✓ Weather limits            PASS   worst wind 3.55 m/s at leg 3 (rtl)
 ✓ RTH reserve               PASS   reserve intact for RTH from all 4 leg(s)
 ◌ Ground risk class         N/A    not evaluated
-  Warnings                  1      ENERGY_MODEL_UNCALIBRATED
+  Warnings                  2      ENERGY_MODEL_UNCALIBRATED, HOVER_POWER_USED_AS_DESCENT_POWER
 
 Status: NO-GO
-Blocked by: missing evidence (geofence, resource, link, obstacle, ground_risk); blocking warnings (ENERGY_MODEL_UNCALIBRATED) — the checklist is fail-closed
+Blocked by: missing evidence (geofence, resource, link, obstacle, ground_risk); blocking warnings (ENERGY_MODEL_UNCALIBRATED, HOVER_POWER_USED_AS_DESCENT_POWER) — the checklist is fail-closed
 
 $ bvlos-sim estimate alpine_infeasible.yaml small_battery.yaml --format summary
-INFEASIBLE   reserve −36.2 %   flight 7m 58s   RTH infeasible   warnings 1   [RESERVE_BELOW_THRESHOLD]
+INFEASIBLE   reserve −95.0 %   flight 7m 58s   RTH infeasible   warnings 2   [RESERVE_BELOW_THRESHOLD]
 ```
 
 A `GO` is reachable, and the repository ships the mission that earns one — every
@@ -43,12 +43,14 @@ warning waived:
 $ bvlos-sim estimate examples/missions/pipeline_demo_001_go.yaml \
     examples/vehicles/quadplane_v1_complete.yaml \
     --calibration examples/calibration/quadplane_v1_calibration.json \
+    --calibration-traces examples/flight_logs/pipeline_demo_001_trace.json \
     --format checklist
 ...
 ✓ Obstacle clearance        PASS   0 violations across 3 leg(s) and 1 obstacle(s)
 ✓ Weather limits            PASS   worst wind 2.72 m/s at leg 1 (wp1)
 ✓ RTH feasibility           PASS   selected external resource covers RTH peak power
   Ground risk class         INFO   mission iGRC 3
+  Departure time            INFO   2026-07-21T12:00:00Z
   Warnings                  NONE
 
 Status: GO
@@ -70,7 +72,18 @@ uv run bvlos-sim estimate \
 Expect `Status: NO-GO` and exit `10` — the demo deliberately omits
 geofence/resource/link/obstacle/ground-risk evidence, and the checklist is
 fail-closed.
-Add `--engineering-only` for the pure-physics verdict (`FEASIBLE`, exit `0`).
+
+Add `--engineering-only` for the pure-physics verdict. It changes the exit
+code to `0`, not the checklist: the operational verdict is never
+renderer-dependent, so `--format checklist` still prints `Status: NO-GO`. To
+*read* the engineering answer, ask the summary renderer for it:
+
+```text
+$ bvlos-sim estimate examples/real_world/alpine_mission.yaml \
+    examples/real_world/quadplane_v1.yaml --format summary --engineering-only
+FEASIBLE   reserve 262.7 %   flight 7m 58s   warnings 2
+```
+
 The [getting-started tutorial](./docs/getting-started.md) walks through both,
 then through the complete-evidence mission that earns a `GO`.
 
@@ -93,7 +106,7 @@ back into the power model — without both, the command exits `11`:
 uv run bvlos-sim size-battery \
   examples/real_world/alpine_infeasible.yaml \
   examples/real_world/quadplane_small_battery_sizing.yaml --margin 20
-# Minimum feasible capacity: 132.0 Wh   (with 20 % safety margin: 158.4 Wh)
+# Minimum feasible capacity: 153.5 Wh   (with 20 % safety margin: 184.3 Wh)
 ```
 
 Test contingencies — inject a lost link at a waypoint and assert the divert
@@ -110,7 +123,8 @@ uv run bvlos-sim ingest-log flight.bin --trace-id f1 -o trace.json \
   --mission mission.yaml --vehicle vehicle.yaml
 uv run bvlos-sim validate mission.yaml vehicle.yaml trace.json
 uv run bvlos-sim calibrate vehicle.yaml trace.json --format json -o cal.json
-uv run bvlos-sim estimate mission.yaml vehicle.yaml --calibration cal.json
+uv run bvlos-sim estimate mission.yaml vehicle.yaml \
+  --calibration cal.json --calibration-traces trace.json
 ```
 
 Eighteen commands cover estimation, batch runs, Monte Carlo diagnostics,
@@ -138,9 +152,12 @@ Google Earth.
 
 bvlos-sim is a deterministic, offline feasibility model — an early,
 auditable gate *before* regulator-facing tooling and flight testing. It has
-no regulatory standing, uses no live data, ships placeholder vehicle profiles
-you must calibrate against your own logs, and is MIT-licensed with no
-warranty. A `GO` is only as current as your inputs. The reasoning is in
+no regulatory standing, ships placeholder vehicle profiles you must calibrate
+against your own logs, and is MIT-licensed with no warranty. Estimation makes
+no network calls: every input is a static file you fetched and committed, so a
+`GO` is only as current as those files. The `bvlos-fetch-*` helpers above are
+the authoring-time step that produces them, and they stamp each asset with its
+source, licence, and fetch timestamp. The reasoning is in
 [Design](./docs/design.md).
 
 ## Documentation
@@ -157,8 +174,14 @@ warranty. A `GO` is only as current as your inputs. The reasoning is in
 
 [MIT](./LICENSE) — for this project's own code, docs, and synthetic data.
 
-Some bundled example assets are derived from third-party databases with their
-own terms that MIT cannot override: OpenStreetMap landing zones and airspace
-(ODbL 1.0) and Open-Meteo wind (CC BY 4.0). If you redistribute them, or data
-you fetch yourself with the `bvlos-fetch-*` commands, the attribution and
-share-alike obligations in [NOTICE](./NOTICE.md) travel with you.
+Two bundled example assets are derived from third-party databases with their
+own terms that MIT cannot override: `examples/real_world/assets/landing_zones.geojson`
+(OpenStreetMap, ODbL 1.0) and `examples/real_world/assets/wind_grid.yaml`
+(Open-Meteo, CC BY 4.0).
+
+Read [NOTICE](./NOTICE.md) before fetching your own. openAIP airspace is CC
+BY-NC 4.0; openAIP says its data must remain free but may be bundled with a
+paid/commercial application that does not exclusively sell the data.
+Open-Meteo's free API tier is non-commercial only. The applicable attribution
+and source-specific obligations travel with anything you fetch through the
+`bvlos-fetch-*` commands.

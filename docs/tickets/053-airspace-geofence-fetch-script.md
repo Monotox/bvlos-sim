@@ -19,11 +19,12 @@ OpenAIP (`https://www.openaip.net`) is the primary source for structured
 airspace polygons such as CTR, TMA, restricted, prohibited, and danger zones.
 It requires a registered free-tier API key.
 
-The keyless Overpass fallback has limited coverage. OSM airspace data often
+The keyless Overpass fallback has narrower coverage. OSM airspace data often
 uses `relation` geometries with complex multi-polygon shapes for real-world
 CTR/TMA/restricted zones. The implemented Overpass path intentionally reads
-way-based airspace only and prints a warning so operators know to prefer
-OpenAIP when complete coverage matters.
+way-based airspace only and prints a warning so operators know that openAIP has
+broader structured coverage. Neither source is authoritative, complete, or a
+replacement for current AIP, NOTAM/TFR and applicable UAS geo-zone sources.
 
 The Overpass fallback uses `boundary=aeronautical` + `icao:class` tags:
 
@@ -44,13 +45,15 @@ uv run python scripts/fetch_geofences.py <lat_min> <lat_max> <lon_min> <lon_max>
 
 **OpenAIP path:**
 
-- Calls `https://api.openaip.net/api/airspaces` with
+- Calls `https://api.core.openaip.net/api/airspaces` with
   `bbox=<lon_min>,<lat_min>,<lon_max>,<lat_max>`.
 - Sends the API key as `x-openaip-api-key: <key>`.
 - Requires `--api-key` before any network call when `--source openaip`.
-- Maps `icaoClass` / `type` to `kind`:
-  - `RESTRICTED`, `PROHIBITED`, `DANGER` -> `"forbidden"`
-  - `CTR`, `TMA`, `CTA`, and all others -> `"caution"`
+- Walks the Core API's paginated `items` envelope and decodes its integer
+  `icaoClass` / `type` enums.
+- Writes Class C/D and restricted/prohibited/danger areas as `"forbidden"`,
+  preserving the decoded `airspace_class` label; ordinary airspace is skipped
+  rather than misrepresented as a keep-out.
 - Skips non-Polygon and non-MultiPolygon features.
 
 **Overpass fallback path:**
@@ -58,11 +61,11 @@ uv run python scripts/fetch_geofences.py <lat_min> <lat_max> <lon_min> <lon_max>
 - Posts the bounding-box Overpass QL query above.
 - Prints this warning to stderr:
   `"Warning: Overpass path returns way-based airspace only; relation-based zones
-  (most CTR/TMA) are skipped. Use --source openaip for complete coverage."`
+  (most CTR/TMA) are skipped."` The warning directs operators to openAIP for
+  broader structured coverage and to authoritative current sources for the
+  actual flight briefing.
 - Converts way geometry nodes into closed GeoJSON Polygon rings.
-- Maps `icao:class` to `kind`:
-  - `R`, `P` -> `"forbidden"`
-  - `C`, `D`, and all others -> `"caution"`
+- Maps `icao:class` C/D/R/P to `"forbidden"`; other classes are skipped.
 - Skips ways with fewer than three geometry nodes.
 
 ## Updated Alpine Demo

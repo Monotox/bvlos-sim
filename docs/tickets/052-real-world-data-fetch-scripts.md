@@ -40,29 +40,43 @@ results.
 ### `scripts/fetch_wind.py`
 
 ```
-uv run python scripts/fetch_wind.py <lat> <lon> [--departure-time HH:MM] [--date YYYY-MM-DD] [--window-hours N] [--output path]
+uv run python bvlos_sim/scripts/fetch_wind.py <lat_min> <lat_max> <lon_min> <lon_max> [step_deg] [--single-point] [--departure-time HH:MM] [--date YYYY-MM-DD] [--window-hours N] [--output path]
 ```
 
-- Calls `https://api.open-meteo.com/v1/forecast` (or `/v1/archive` when
-  `--date` is in the past) with `hourly=wind_speed_10m,wind_direction_10m,
+- Calls `https://api.open-meteo.com/v1/forecast` (or the historical-forecast
+  endpoint when `--date` is in the past) once per bounded coordinate batch,
+  using comma-paired latitude/longitude lists and
+  `hourly=wind_speed_10m,wind_direction_10m,
   wind_speed_80m,wind_direction_80m,wind_speed_120m,wind_direction_120m,
   wind_speed_180m,wind_direction_180m&wind_speed_unit=ms`.
-- Returns 4 altitude bands (10 m, 80 m, 120 m, 180 m) × 24 hourly time steps
-  for the requested date.
+- Requests four altitude bands (10 m, 80 m, 120 m, 180 m AGL) at every
+  lattice point. Because the asset has one AMSL axis, each location's profile
+  is linearly interpolated onto the common AMSL interval covered by every
+  point. There is no vertical extrapolation: a box with 170 m or more of relief
+  is rejected. Reduce the operating area, assess distinct terrain bands
+  separately, provide a common-AMSL wind product, or deliberately fetch a
+  single-point constant-field approximation. The default 0.1-degree step is an
+  application lattice, not a native-resolution claim: Open-Meteo `best_match`
+  varies by region/model and every returned source-grid-cell centre is
+  preserved in metadata.
 - `--departure-time HH:MM` (default `00:00`) selects the starting forecast
   hour and maps it to `time_s: [0, 3600, ...]` in the output YAML so that
   `time_s=0` corresponds to the planned takeoff time. Without this parameter
   the wind data is temporally wrong for any flight that does not depart at
   midnight.
-- `--window-hours N` (default `4`) limits the output to N hourly slices
-  starting from `--departure-time`, covering a typical mission duration.
+- `--window-hours N` (default `4`) limits the output to N hourly samples
+  starting from `--departure-time`. Strict time coverage ends at sample N-1;
+  four samples at 14:00, 15:00, 16:00, and 17:00 cover elapsed time through
+  three hours.
 - Decomposes speed + direction into east/north components:
   `wind_east = −speed · sin(dir_rad)`, `wind_north = −speed · cos(dir_rad)`
   (meteorological convention: direction is *from*).
-- Writes a `SpatiotemporalWindProvider`-compatible YAML with
-  `lat_min/lat_max/lon_min/lon_max` set to the queried point ± 0.01°,
-  `altitudes_m: [10, 80, 120, 180]`, and `times_s` indexed from 0.
-- No API key. No registration. Free forever.
+- Writes a `SpatiotemporalWindProvider`-compatible YAML whose `axes.lat` and
+  `axes.lon` span the requested box, whose `axes.altitude_m` is the safely
+  covered common AMSL interval, and whose `axes.time_s` starts at 0.
+- The keyless Open-Meteo endpoint is licensed for non-commercial use only.
+  `--api-key` or `$OPEN_METEO_API_KEY` selects the paid customer endpoint for
+  commercial preflight use.
 
 ### `scripts/fetch_terrain.py`
 
@@ -160,11 +174,17 @@ Modified files:
 
 ## Acceptance Criteria
 
-1. `uv run python scripts/fetch_wind.py 47.0 8.0 --departure-time 14:00 --date 2025-06-15`
-   produces a valid `SpatiotemporalWindProvider` YAML where `times_s[0] == 0`
-   corresponds to 14:00 UTC on the given date.
-1a. `uv run python scripts/fetch_wind.py 47.0 8.0` (no departure-time) still
-    produces valid output defaulting to the 00:00 window.
+1. `uv run python bvlos_sim/scripts/fetch_wind.py 51.9 52.1 3.9 4.1 0.1 --departure-time 14:00 --date 2025-06-15`
+   produces a valid `SpatiotemporalWindProvider` YAML where
+   `axes.time_s[0] == 0`
+   corresponds to 14:00 UTC on the given date. The low-relief box has a common
+   AMSL interval for every returned AGL profile.
+1a. `uv run python bvlos_sim/scripts/fetch_wind.py 51.9 52.1 3.9 4.1` (no
+    departure-time) still produces valid output defaulting to the 00:00 window.
+1b. A mountainous box with no common AMSL interval fails rather than vertically
+    extrapolating. Such an operation needs a smaller area, separate assessments,
+    a common-AMSL source product, or an explicitly accepted `--single-point`
+    approximation; multiple wind files cannot be combined in one mission.
 2. `uv run python scripts/fetch_terrain.py 46.9 47.1 7.9 8.1 0.01` produces a
    valid `GridTerrainProvider` YAML; elevations are non-trivially non-zero.
 3. `uv run python scripts/fetch_landing_zones.py 46.9 47.1 7.9 8.1` produces a

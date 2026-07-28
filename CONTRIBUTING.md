@@ -4,16 +4,20 @@
 
 ```bash
 uv sync
-uv run bvlos-sim --help     # or: uv run python -m main --help
+uv run bvlos-sim --help     # or: uv run python -m bvlos_sim --help
 ```
 
 Before every pull request, run and report:
 
 ```bash
 uv run ruff check .
+uv run --with mypy --with types-PyYAML mypy bvlos_sim
 uv run pytest
 uv run python bvlos_sim/scripts/cli_batch_audit.py   # exercises the CLI end to end
 ```
+
+CI gates on all four; `mypy` runs against `bvlos_sim` only, and the package
+ships `py.typed`.
 
 Optional extras: `--extra flight-logs` (binary log readers), `--extra sitl`
 (live SITL tests), `--extra scripts` (data-fetch helpers).
@@ -82,7 +86,13 @@ needs: `vehicle_id`/`display_name`/`vehicle_class`; `mass.empty_kg` and
 stating which values are published and which are derived. Add a README entry in
 the same format as the existing ones. Review checks that no estimated value
 masquerades as manufacturer-sourced — `calibration_status` is read by the
-estimator, so claiming `manufacturer_derived` silences a `GO`-blocking warning.
+estimator, and each value has a different consequence:
+`placeholder_values` raises `ENERGY_MODEL_UNCALIBRATED`;
+`manufacturer_derived` raises `ENERGY_MODEL_CALIBRATION_SELF_DECLARED`, which
+is waivable but must be named in `constraints.accepted_warning_codes`, so the
+attestation lands on the record; only `log_calibrated` backed by energy
+calibration evidence is silent. Claiming `manufacturer_derived` therefore does
+not buy a quiet `GO` — it buys a different warning someone has to sign for.
 
 ## Documentation style
 

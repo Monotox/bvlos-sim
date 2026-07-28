@@ -25,8 +25,17 @@ from bvlos_sim.estimator.core.enums import (
 
 _DOC = Path(__file__).resolve().parents[1] / "docs" / "cli.md"
 _MISSIONS_DOC = Path(__file__).resolve().parents[1] / "docs" / "missions.md"
+_DESIGN_DOC = Path(__file__).resolve().parents[1] / "docs" / "design.md"
 
-_COUNT_WORDS = {2: "Two", 3: "Three", 4: "Four", 5: "Five", 6: "Six"}
+_COUNT_WORDS = {
+    2: "Two",
+    3: "Three",
+    4: "Four",
+    5: "Five",
+    6: "Six",
+    7: "Seven",
+    8: "Eight",
+}
 
 
 def _table_codes(section_heading: str) -> set[str]:
@@ -126,4 +135,28 @@ def test_the_missions_page_names_the_same_non_waivable_codes() -> None:
         assert f"`{code}`" in text, (
             f"docs/missions.md never names {code}, which "
             "constraints.accepted_warning_codes rejects."
+        )
+
+
+def test_the_design_page_names_the_same_non_waivable_codes() -> None:
+    """design.md explains the fail-closed floor and drifted to a stale count.
+
+    It said "three" long after the set held four, because only cli.md and
+    missions.md were pinned. The page a reader trusts for *why* the floor
+    exists must not disagree with the two that list it.
+    """
+    expected = _COUNT_WORDS[len(NON_WAIVABLE_WARNING_CODES)].lower()
+    raw = _DESIGN_DOC.read_text(encoding="utf-8")
+    # Prose is hard-wrapped; a rewrap must not fail this test.
+    text = " ".join(raw.split())
+
+    assert f"any of the {expected} would be waiving" in text, (
+        f"docs/design.md must state the non-waivable floor holds {expected} "
+        f"codes: NON_WAIVABLE_WARNING_CODES holds "
+        f"{len(NON_WAIVABLE_WARNING_CODES)}."
+    )
+    for code in sorted(NON_WAIVABLE_WARNING_CODES):
+        assert f"`{code}`" in text, (
+            f"docs/design.md never names {code}, which the fail-closed floor "
+            "makes permanently blocking."
         )

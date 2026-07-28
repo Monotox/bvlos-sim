@@ -113,7 +113,7 @@ The spec listed eight core output/envelope contracts. Five more report/artifact
 contracts have been added to the repo since this ticket was written; they are
 included for completeness, each sourced from its own constant:
 `VALIDATION_REPORT_SCHEMA_VERSION` (`validation-report.v2`),
-`CALIBRATION_PROFILE_SCHEMA_VERSION` (`calibration-profile.v1`),
+`CALIBRATION_PROFILE_SCHEMA_VERSION` (`calibration-profile.v2`),
 `FLIGHT_TRACE_SCHEMA_VERSION` (`flight-trace.v1`),
 `PHASE_SEGMENT_SCHEMA_VERSION` (`phase-segments.v1`), and
 `SORA_ASSESSMENT_SCHEMA_VERSION` (`sora-assessment.v3`). Including them does not
