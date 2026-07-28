@@ -1043,3 +1043,76 @@ def test_terrain_clearance_boundary(
         assert violation.code == FailureCode.TERRAIN_CLEARANCE_VIOLATED
         assert violation.required_clearance_m == pytest.approx(_TERRAIN_CLEARANCE_M)
         assert violation.vertical_clearance_m == pytest.approx(cruise_amsl_m)
+
+
+def _clear_of_route_obstacles(count: int) -> ListObstacleProvider:
+    """Obstacles far enough north of the route that none of them conflicts.
+
+    A conflict stops the scan at the first offending segment, which is exactly
+    the shortcut a cost measurement must not take.
+    """
+    return ListObstacleProvider(
+        [
+            Obstacle.model_validate(
+                {
+                    "id": f"mast-{index}",
+                    "geometry": {
+                        "type": "point",
+                        "points": [{"lat": 52.5 + index * 0.001, "lon": 4.0}],
+                    },
+                    "height_m": 45.0,
+                    "radius_m": 15.0,
+                }
+            )
+            for index in range(count)
+        ]
+    )
+
+
+def test_obstacle_scan_builds_one_metric_frame_per_segment_not_per_obstacle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Projection frames were rebuilt once per (obstacle, segment) pair.
+
+    The local metric frame depends only on the segment's midpoint, but it was
+    constructed inside the obstacle loop, so the pyproj Transformer pair was
+    rebuilt for every obstacle over every segment. Transformer construction is
+    expensive enough to swamp everything else: a 10-waypoint, 50-obstacle
+    mission spent 46.2 s of 47.8 s building 7800 transformers for 78 distinct
+    midpoints, and a 100-obstacle mission took 94 s. Obstacle evidence is
+    mandatory for a GO, so the cost of scanning it decided whether an
+    operational verdict was reachable at all.
+
+    Frame construction must therefore depend on the route, not on how many
+    obstacles are checked against it.
+    """
+    from bvlos_sim.estimator.execution import obstacle as obstacle_module
+
+    built: list[tuple[float, float]] = []
+    original = obstacle_module._local_metric_transformers
+
+    def counting(centre_lat: float, centre_lon: float):
+        built.append((centre_lat, centre_lon))
+        return original(centre_lat, centre_lon)
+
+    monkeypatch.setattr(obstacle_module, "_local_metric_transformers", counting)
+
+    counts: list[int] = []
+    for obstacle_count in (1, 25):
+        built.clear()
+        result = try_estimate_mission_distance_time(
+            _mission_with_obstacle_clearance(),
+            make_vehicle(),
+            obstacle_provider=_clear_of_route_obstacles(obstacle_count),
+        )
+        assert result.obstacle is not None
+        assert result.obstacle.is_feasible
+        assert result.obstacle.checked_obstacle_count == obstacle_count
+        counts.append(len(built))
+        # Never twice for the same midpoint, whatever the obstacle count.
+        assert len(set(built)) == len(built)
+
+    assert counts[0] == counts[1], (
+        f"frame construction scales with obstacle count: {counts[0]} frames for "
+        f"1 obstacle, {counts[1]} for 25"
+    )

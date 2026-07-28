@@ -51,6 +51,101 @@ class CompiledObstacle:
 
 
 @dataclass(frozen=True)
+class _SegmentFrame:
+    """One route segment expressed in a metric frame centred on that segment."""
+
+    forward: Transformer
+    inverse: Transformer
+    metric_route: LineString
+    # The flown altitude profile is piecewise linear with a kink where the
+    # climb or descent completes, and it never sits above the straight line
+    # between the sample endpoints. Take the conservative lower endpoint, as
+    # the terrain check already does, rather than re-deriving a line that can
+    # overstate height by tens of metres inside the segment holding the kink.
+    altitude_amsl_m: float
+
+
+class _LegFrames:
+    """Local metric frames for one leg's samples, built once and shared.
+
+    A frame depends only on where the segment is, never on the obstacle being
+    tested against it -- but the obstacle loop encloses the segment loop, so
+    building frames down there constructed the same pair of pyproj
+    Transformers once per (obstacle, segment) pair instead of once per
+    segment. Transformer construction then dominated the entire estimate: a
+    10-waypoint, 50-obstacle mission spent 46.2 s of 47.8 s building 7800
+    transformers for 78 distinct segment midpoints, and cost grew linearly in
+    obstacles on top of segments. Obstacle evidence is mandatory for a GO, so
+    that made an operational verdict unaffordable at realistic mission sizes.
+
+    Frames are built on first use, which keeps the scan's early exit at the
+    first conflicting segment as cheap as it was before.
+    """
+
+    def __init__(self, samples: list[SpatialSample], *, geod: Geod) -> None:
+        self._samples = samples
+        self._geod = geod
+        self._segments: dict[int, _SegmentFrame] = {}
+        self._point_forward: Transformer | None = None
+
+    def segment_count(self) -> int:
+        return max(len(self._samples) - 1, 0)
+
+    def segment(self, index: int) -> _SegmentFrame:
+        frame = self._segments.get(index)
+        if frame is None:
+            frame = _build_segment_frame(
+                self._samples[index],
+                self._samples[index + 1],
+                geod=self._geod,
+            )
+            self._segments[index] = frame
+        return frame
+
+    def point_forward(self) -> Transformer:
+        """Forward transformer for a leg that sampled down to a single point."""
+        if self._point_forward is None:
+            sample = self._samples[0]
+            self._point_forward, _ = _local_metric_transformers(sample.lat, sample.lon)
+        return self._point_forward
+
+
+def _build_segment_frame(
+    start: SpatialSample, end: SpatialSample, *, geod: Geod
+) -> _SegmentFrame:
+    """Build the metric frame centred on a segment's geodesic midpoint."""
+
+    track_deg, _, distance_m = geod.inv(
+        start.lon,
+        start.lat,
+        end.lon,
+        end.lat,
+    )
+    distance_m = abs(float(distance_m))
+    if distance_m == 0.0:
+        centre_lon, centre_lat = start.lon, start.lat
+    else:
+        centre_lon, centre_lat, _ = geod.fwd(
+            start.lon,
+            start.lat,
+            track_deg,
+            distance_m / 2.0,
+        )
+    forward, inverse = _local_metric_transformers(centre_lat, centre_lon)
+    return _SegmentFrame(
+        forward=forward,
+        inverse=inverse,
+        metric_route=LineString(
+            [
+                forward.transform(start.lon, start.lat),
+                forward.transform(end.lon, end.lat),
+            ]
+        ),
+        altitude_amsl_m=min(start.altitude_amsl_m, end.altitude_amsl_m),
+    )
+
+
+@dataclass(frozen=True)
 class ObstacleEvaluation:
     obstacle: ObstacleEstimate | None
     failure: EstimatorFailure | None
@@ -102,6 +197,7 @@ def evaluate_obstacle_clearance(context: EstimationContext) -> ObstacleEvaluatio
             context.route_legs,
             geod=context.geod,
             max_segment_length_m=context.resolved_options.max_segment_length_m,
+            loiter_orbit_radius_m=context.vehicle.performance.turn_radius_m,
             resolution_providers=(terrain_provider,)
             if terrain_active and terrain_provider is not None
             else (),
@@ -288,9 +384,12 @@ def _continuous_obstacle_violations(
 ) -> list[ObstacleClearanceViolation]:
     """Check continuous route segments against metric obstacle footprints."""
 
-    if not samples:
+    if not samples or not compiled_obstacles:
         return []
     violations: list[ObstacleClearanceViolation] = []
+    # Hoisted out of the obstacle loop below: the frames describe the route,
+    # not the obstacles, so every obstacle reuses them. See _LegFrames.
+    frames = _LegFrames(samples, geod=geod)
     for compiled in compiled_obstacles:
         obstacle = compiled.obstacle
         required_m = required_clearance_m + obstacle.uncertainty_m
@@ -299,7 +398,7 @@ def _continuous_obstacle_violations(
         conflict: tuple[float, float, float, float] | None = None
         if len(samples) == 1:
             sample = samples[0]
-            forward, _ = _local_metric_transformers(sample.lat, sample.lon)
+            forward = frames.point_forward()
             metric_geometry = transform_geometry(forward.transform, compiled.geometry)
             metric_point = Point(*forward.transform(sample.lon, sample.lat))
             horizontal_distance_m = metric_point.distance(metric_geometry)
@@ -311,14 +410,12 @@ def _continuous_obstacle_violations(
                     horizontal_distance_m,
                 )
         else:
-            for start, end in zip(samples, samples[1:]):
+            for index in range(frames.segment_count()):
                 conflict = _segment_obstacle_conflict(
-                    start,
-                    end,
+                    frames.segment(index),
                     compiled=compiled,
                     horizontal_limit_m=horizontal_limit_m,
                     required_vertical_clearance_m=required_m,
-                    geod=geod,
                 )
                 if conflict is not None:
                     break
@@ -349,40 +446,16 @@ def _continuous_obstacle_violations(
 
 
 def _segment_obstacle_conflict(
-    start: SpatialSample,
-    end: SpatialSample,
+    frame: _SegmentFrame,
     *,
     compiled: CompiledObstacle,
     horizontal_limit_m: float,
     required_vertical_clearance_m: float,
-    geod: Geod,
 ) -> tuple[float, float, float, float] | None:
     """Return the lowest-altitude point inside an obstacle's buffered footprint."""
 
-    track_deg, _, distance_m = geod.inv(
-        start.lon,
-        start.lat,
-        end.lon,
-        end.lat,
-    )
-    distance_m = abs(float(distance_m))
-    if distance_m == 0.0:
-        centre_lon, centre_lat = start.lon, start.lat
-    else:
-        centre_lon, centre_lat, _ = geod.fwd(
-            start.lon,
-            start.lat,
-            track_deg,
-            distance_m / 2.0,
-        )
-    forward, inverse = _local_metric_transformers(centre_lat, centre_lon)
-    metric_route = LineString(
-        [
-            forward.transform(start.lon, start.lat),
-            forward.transform(end.lon, end.lat),
-        ]
-    )
-    metric_geometry = transform_geometry(forward.transform, compiled.geometry)
+    metric_route = frame.metric_route
+    metric_geometry = transform_geometry(frame.forward.transform, compiled.geometry)
     # Proximity is a distance test, not an intersection test. Intersecting a
     # route line with an unbuffered Point is empty unless the coordinates are
     # bit-identical, so a zero-radius obstacle under the default (absent)
@@ -399,18 +472,13 @@ def _segment_obstacle_conflict(
         metric_route.project(Point(x, y), normalized=True)
         for x, y in _intersection_coordinates(intersection)
     ]
-    # The flown altitude profile is piecewise linear with a kink where the
-    # climb or descent completes, and it never sits above the straight line
-    # between the sample endpoints. Take the conservative lower endpoint, as
-    # the terrain check already does, rather than re-deriving a line that can
-    # overstate height by tens of metres inside the segment holding the kink.
-    altitude_m = min(start.altitude_amsl_m, end.altitude_amsl_m)
+    altitude_m = frame.altitude_amsl_m
     if altitude_m - compiled.obstacle.height_m >= required_vertical_clearance_m:
         return None
     fraction = min(fractions, default=0.0)
     metric_point = metric_route.interpolate(fraction, normalized=True)
     horizontal_distance_m = metric_point.distance(metric_geometry)
-    lon, lat = inverse.transform(metric_point.x, metric_point.y)
+    lon, lat = frame.inverse.transform(metric_point.x, metric_point.y)
     return float(lon), float(lat), altitude_m, horizontal_distance_m
 
 

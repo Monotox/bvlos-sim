@@ -8,7 +8,15 @@ from bvlos_sim.estimator.core.obstacle import Obstacle
 
 
 class ObstacleProvider(Protocol):
-    provider_id: str
+    @property
+    def provider_id(self) -> str:
+        """Stable identifier for the source of these obstacles.
+
+        Declared read-only rather than as a mutable attribute so a frozen
+        dataclass provider satisfies the Protocol: ListObstacleProvider is
+        frozen, so its provider_id is not assignable and could not match
+        ``provider_id: str``. Nothing reassigns it.
+        """
 
     def obstacles(self) -> tuple[Obstacle, ...]:
         """Return static obstacles available to the estimator."""
@@ -23,6 +31,12 @@ class ListObstacleProvider:
 
     def __init__(self, items: Sequence[Obstacle]) -> None:
         object.__setattr__(self, "items", tuple(items))
+        # The custom __init__ replaces the dataclass-generated one, and
+        # slots=True keeps the field default off the class, so provider_id was
+        # never actually set: obstacle_provider_id() fell through to its
+        # class-name fallback and recorded "ListObstacleProvider" as
+        # provenance instead of the declared "static_list".
+        object.__setattr__(self, "provider_id", "static_list")
 
     def obstacles(self) -> tuple[Obstacle, ...]:
         return self.items
