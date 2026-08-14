@@ -134,7 +134,7 @@ requires-dist = [
     { name = "pymavlink", marker = "extra == 'flight-logs'", specifier = "==2.4.49" },
     { name = "pymavlink", marker = "extra == 'sitl'", specifier = "==2.4.49" },
     { name = "pyproj", specifier = ">=3.7.2,<4" },
-    { name = "pyulog", marker = "extra == 'flight-logs'", specifier = ">=1.2.2" },
+    { name = "pyulog", marker = "extra == 'flight-logs'", specifier = ">=1.2.4" },
     { name = "pyyaml", specifier = ">=6.0.3,<7" },
     { name = "requests", marker = "extra == 'scripts'", specifier = ">=2.32.0" },
     { name = "rich", specifier = ">=15.0.0,<16" },
@@ -1078,14 +1078,14 @@ wheels = [
 
 [[package]]
 name = "pyulog"
-version = "1.2.3"
+version = "1.2.4"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/e0/9a/5fc70f3ac7033e07cb4fad927a9c18b6547bb310aa40f536ecd480a7cd46/pyulog-1.2.3.tar.gz", hash = "sha256:ea67e8284f33af9c6a2ce6072aad59c207323651243648661c68141e9a802734", size = 81146, upload-time = "2026-06-16T07:08:13.187Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/42/8f/0bbe7c1531c930e3cfb720e2e4454ebc77aaa74b2fd741db205f27b6f778/pyulog-1.2.4.tar.gz", hash = "sha256:fb0edfde4d545ba46f0f6fb508630547aa02a627a793371e08deff2e2689eba7", size = 131815, upload-time = "2026-08-06T09:53:10.062Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/a6/c7/b69618b216523e3f3d13425a15df47fea16a968d01dbefe949f9fd365898/pyulog-1.2.3-py3-none-any.whl", hash = "sha256:bffbada69dc852a3ab796ec30a35bdb6594edc5f2ebebcb2831c3be9780ac64d", size = 52285, upload-time = "2026-06-16T07:08:11.856Z" },
+    { url = "https://files.pythonhosted.org/packages/bd/f4/b25b45c2bce6706b4dd0afaf95bb91938f9c48606436ca5054e604e8462f/pyulog-1.2.4-py3-none-any.whl", hash = "sha256:6830f2c2649a77b00c318a3e519fe87badc8c5f45b8c21cf17a279600d5f3db6", size = 52310, upload-time = "2026-08-06T09:53:08.453Z" },
 ]
 
 [[package]]
